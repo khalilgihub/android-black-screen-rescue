@@ -1,0 +1,23 @@
+# Copy-Paste Prompt for Vision-Capable AI Agents
+
+Paste this into any vision-capable AI coding agent (Antigravity, Claude Code, Cursor, Gemini CLI, Codex, etc.) opened in this repository folder. Fill in the `[BRACKETS]` first.
+
+---
+
+```text
+My Android phone ([PHONE MODEL, e.g. CMF Phone 1 / Samsung / Xiaomi]) has a completely black/broken screen, and USB Debugging (ADB) is OFF.
+It is plugged into my computer over USB (with WinUSB bound via Zadig on Windows), and my lock screen password/PIN is: [YOUR_PASSWORD_OR_PIN].
+
+Please use `phone_bridge.py` in this folder to:
+1. Run `python phone_bridge.py list` to verify the phone is detected over USB.
+2. Unlock the phone using `python phone_bridge.py unlock [YOUR_PASSWORD_OR_PIN]`.
+3. Open Android Settings and capture a live screenshot using:
+   `python phone_bridge.py do meta+i sleep:1.2`
+4. Read `latest.png` after EVERY step so you can see the exact screen state and focus highlight before sending the next keys.
+   - Remember: unregistering HID between runs clears keyboard focus, so always combine focus movement + `enter` in the SAME `do` command (e.g. `do tab*2 down*25 enter`).
+   - If `PrintScreen` fails with "No new screenshot saved", the screen may be asleep or on a `FLAG_SECURE` screen — send `do left` or `do meta+enter sleep:0.5 meta+i` to recover.
+5. Navigate to **About phone → Build number** (or Software info → Build number), tap it 8 times, and confirm with `[YOUR_PASSWORD_OR_PIN]` until `latest.png` shows "You are now a developer!".
+6. Navigate to **System → Developer options → USB debugging**, toggle it ON, and confirm the **"Allow USB debugging?"** popup using `python phone_bridge.py keys tab right enter` (use `keys`, not `do`, because USB will re-enumerate into ADB mode).
+7. Run `adb devices -l`. If the device shows `unauthorized`, run `python phone_bridge.py approve-rsa` (which triggers the RSA prompt, kills adb so libusb can open the device, checks "Always allow from this computer", clicks Allow, and re-checks `adb devices -l`).
+8. Once `adb devices -l` shows `device`, launch `scrcpy` so I can see and control my phone live on my computer!
+```

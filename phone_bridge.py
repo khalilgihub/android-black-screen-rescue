@@ -1,0 +1,604 @@
+#!/usr/bin/env python3
+"""
+Android Black-Screen Rescue Bridge (AOA 2.0 HID + Raw MTP over libusb)
+
+Control and SEE an Android phone with a completely dead/black screen when
+USB Debugging (ADB) is OFF — with zero third-party Python packages required.
+
+How it works:
+  1. Uses USB Control Endpoint 0 (Android Open Accessory 2.0 HID) to register
+     a virtual USB keyboard and inject keystrokes (including Meta+I for Settings
+     and PrintScreen) without the host OS intercepting them.
+  2. Uses USB Bulk IN/OUT endpoints (raw MTP over the same libusb handle) to
+     diff Pictures/Screenshots before & after PrintScreen and pull the brand-new
+     PNG screenshot in ~1 second.
+
+Usage:
+  python phone_bridge.py list
+  python phone_bridge.py unlock <password>
+  python phone_bridge.py snap
+  python phone_bridge.py do meta+i sleep:1.0 tab enter
+  python phone_bridge.py keys tab right enter
+  python phone_bridge.py approve-rsa
+"""
+
+import argparse
+import ctypes
+import glob
+import os
+import platform
+import shutil
+import struct
+import subprocess
+import sys
+import time
+
+# USB / AOA 2.0 HID constants
+REQ_TYPE_OUT = 0x40
+ACCESSORY_REGISTER_HID = 54
+ACCESSORY_UNREGISTER_HID = 55
+ACCESSORY_SET_HID_REPORT_DESC = 56
+ACCESSORY_SEND_HID_EVENT = 57
+
+# Standard USB Boot Keyboard HID Report Descriptor (8-byte report)
+KEYBOARD_REPORT_DESC = bytes([
+    0x05, 0x01,  # Usage Page (Generic Desktop)
+    0x09, 0x06,  # Usage (Keyboard)
+    0xA1, 0x01,  # Collection (Application)
+    0x05, 0x07,  #   Usage Page (Key Codes)
+    0x19, 0xE0,  #   Usage Minimum (224)
+    0x29, 0xE7,  #   Usage Maximum (231)
+    0x15, 0x00,  #   Logical Minimum (0)
+    0x25, 0x01,  #   Logical Maximum (1)
+    0x75, 0x01,  #   Report Size (1)
+    0x95, 0x08,  #   Report Count (8)
+    0x81, 0x02,  #   Input (Data, Var, Abs) - Modifier byte
+    0x95, 0x01,  #   Report Count (1)
+    0x75, 0x08,  #   Report Size (8)
+    0x81, 0x01,  #   Input (Constant) - Reserved byte
+    0x95, 0x06,  #   Report Count (6)
+    0x75, 0x08,  #   Report Size (8)
+    0x15, 0x00,  #   Logical Minimum (0)
+    0x25, 0x65,  #   Logical Maximum (101)
+    0x05, 0x07,  #   Usage Page (Key Codes)
+    0x19, 0x00,  #   Usage Minimum (0)
+    0x29, 0x65,  #   Usage Maximum (101)
+    0x81, 0x00,  #   Input (Data, Array) - 6 keycodes
+    0xC0,        # End Collection
+])
+
+MOD_CTRL = 0x01
+MOD_SHIFT = 0x02
+MOD_ALT = 0x04
+MOD_META = 0x08
+
+KEY_MAP = {
+    "enter": 0x28,
+    "esc": 0x29,
+    "backspace": 0x2A,
+    "tab": 0x2B,
+    "space": 0x2C,
+    "minus": 0x2D,
+    "equal": 0x2E,
+    "slash": 0x38,
+    "prtsc": 0x46,
+    "printscreen": 0x46,
+    "home": 0x4A,
+    "pgup": 0x4B,
+    "delete": 0x4C,
+    "end": 0x4D,
+    "pgdn": 0x4E,
+    "right": 0x4F,
+    "left": 0x50,
+    "down": 0x51,
+    "up": 0x52,
+}
+for _i, _ch in enumerate("abcdefghijklmnopqrstuvwxyz"):
+    KEY_MAP[_ch] = 0x04 + _i
+for _i, _ch in enumerate("123456789"):
+    KEY_MAP[_ch] = 0x1E + _i
+KEY_MAP["0"] = 0x27
+KEY_MAP[" "] = 0x2C
+KEY_MAP["-"] = 0x2D
+KEY_MAP["="] = 0x2E
+KEY_MAP["."] = 0x37
+KEY_MAP["/"] = 0x38
+
+# Known Android USB Vendor IDs for auto-detection fallback
+ANDROID_VIDS = {
+    0x18D1,  # Google / AOA
+    0x04E8,  # Samsung
+    0x0E8D,  # MediaTek (Nothing, CMF, Infinix, Oppo, etc.)
+    0x2717,  # Xiaomi
+    0x2A70,  # OnePlus
+    0x22D9,  # OPPO / Realme
+    0x2D95,  # Vivo
+    0x12D1,  # Huawei
+    0x22B8,  # Motorola
+    0x0FCE,  # Sony
+    0x0B05,  # ASUS
+    0x05C6,  # Qualcomm
+    0x2E04,  # Nothing
+}
+
+
+class DeviceDescriptor(ctypes.Structure):
+    _fields_ = [
+        ("bLength", ctypes.c_uint8),
+        ("bDescriptorType", ctypes.c_uint8),
+        ("bcdUSB", ctypes.c_uint16),
+        ("bDeviceClass", ctypes.c_uint8),
+        ("bDeviceSubClass", ctypes.c_uint8),
+        ("bDeviceProtocol", ctypes.c_uint8),
+        ("bMaxPacketSize0", ctypes.c_uint8),
+        ("idVendor", ctypes.c_uint16),
+        ("idProduct", ctypes.c_uint16),
+        ("bcdDevice", ctypes.c_uint16),
+        ("iManufacturer", ctypes.c_uint8),
+        ("iProduct", ctypes.c_uint8),
+        ("iSerialNumber", ctypes.c_uint8),
+        ("bNumConfigurations", ctypes.c_uint8),
+    ]
+
+
+def find_libusb(explicit_path=None):
+    """Locate libusb-1.0 shared library automatically (reuses scrcpy's DLL on Windows)."""
+    if explicit_path:
+        return explicit_path
+
+    candidates = []
+    system = platform.system()
+    if system == "Windows":
+        scrcpy_exe = shutil.which("scrcpy")
+        if scrcpy_exe:
+            scrcpy_dir = os.path.dirname(os.path.realpath(scrcpy_exe))
+            candidates.append(os.path.join(scrcpy_dir, "libusb-1.0.dll"))
+        # Also search WinGet packages for scrcpy
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            candidates.extend(
+                glob.glob(
+                    os.path.join(
+                        local_app,
+                        "Microsoft",
+                        "WinGet",
+                        "Packages",
+                        "Genymobile.scrcpy*",
+                        "*",
+                        "libusb-1.0.dll",
+                    )
+                )
+            )
+        candidates.append("libusb-1.0.dll")
+    elif system == "Darwin":
+        candidates.extend([
+            "/opt/homebrew/lib/libusb-1.0.dylib",
+            "/usr/local/lib/libusb-1.0.dylib",
+            "libusb-1.0.dylib",
+        ])
+    else:
+        candidates.extend([
+            "libusb-1.0.so.0",
+            "libusb-1.0.so",
+            "/usr/lib/x86_64-linux-gnu/libusb-1.0.so.0",
+            "/usr/lib/aarch64-linux-gnu/libusb-1.0.so.0",
+        ])
+
+    for path in candidates:
+        try:
+            ctypes.CDLL(path)
+            return path
+        except OSError:
+            continue
+
+    raise RuntimeError(
+        "Could not find libusb-1.0. Install scrcpy (which bundles libusb-1.0.dll on Windows) "
+        "or pass --libusb /path/to/libusb-1.0"
+    )
+
+
+def load_libusb(path):
+    lib = ctypes.CDLL(path)
+    lib.libusb_init.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+    lib.libusb_init.restype = ctypes.c_int
+    lib.libusb_exit.argtypes = [ctypes.c_void_p]
+    lib.libusb_get_device_list.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))]
+    lib.libusb_get_device_list.restype = ctypes.c_ssize_t
+    lib.libusb_free_device_list.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int]
+    lib.libusb_get_device_descriptor.argtypes = [ctypes.c_void_p, ctypes.POINTER(DeviceDescriptor)]
+    lib.libusb_get_device_descriptor.restype = ctypes.c_int
+    lib.libusb_open.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    lib.libusb_open.restype = ctypes.c_int
+    lib.libusb_open_device_with_vid_pid.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_uint16]
+    lib.libusb_open_device_with_vid_pid.restype = ctypes.c_void_p
+    lib.libusb_close.argtypes = [ctypes.c_void_p]
+    lib.libusb_claim_interface.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.libusb_claim_interface.restype = ctypes.c_int
+    lib.libusb_release_interface.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.libusb_release_interface.restype = ctypes.c_int
+    lib.libusb_bulk_transfer.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint8, ctypes.c_char_p, ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int), ctypes.c_uint,
+    ]
+    lib.libusb_bulk_transfer.restype = ctypes.c_int
+    lib.libusb_control_transfer.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint16,
+        ctypes.c_uint16, ctypes.c_char_p, ctypes.c_uint16, ctypes.c_uint,
+    ]
+    lib.libusb_control_transfer.restype = ctypes.c_int
+    return lib
+
+
+def list_usb_devices(lib):
+    ctx = ctypes.c_void_p()
+    lib.libusb_init(ctypes.byref(ctx))
+    devs = ctypes.POINTER(ctypes.c_void_p)()
+    count = lib.libusb_get_device_list(ctx, ctypes.byref(devs))
+    results = []
+    for i in range(max(count, 0)):
+        desc = DeviceDescriptor()
+        if lib.libusb_get_device_descriptor(devs[i], ctypes.byref(desc)) == 0:
+            results.append((desc.idVendor, desc.idProduct, desc.bDeviceClass))
+    lib.libusb_free_device_list(devs, 1)
+    lib.libusb_exit(ctx)
+    return results
+
+
+def auto_detect_device(lib):
+    devices = list_usb_devices(lib)
+    for vid, pid, _ in devices:
+        if vid in ANDROID_VIDS:
+            return vid, pid
+    raise RuntimeError(
+        "No known Android USB device auto-detected. Run `python phone_bridge.py list` "
+        "and pass --vid 0xXXXX --pid 0xYYYY explicitly."
+    )
+
+
+class PhoneBridge:
+    def __init__(self, lib, vid, pid):
+        self.lib = lib
+        self.vid = vid
+        self.pid = pid
+        self.ctx = ctypes.c_void_p()
+        if lib.libusb_init(ctypes.byref(self.ctx)) != 0:
+            raise RuntimeError("libusb_init failed")
+        self.h = lib.libusb_open_device_with_vid_pid(self.ctx, vid, pid)
+        if not self.h:
+            lib.libusb_exit(self.ctx)
+            raise RuntimeError(
+                f"Could not open USB device {vid:04x}:{pid:04x}. "
+                "On Windows, bind the device to WinUSB via Zadig (and stop adb if running)."
+            )
+        self.txid = 1
+        self.claimed = False
+        self.mtp_iface = 0
+        self.ep_in = None
+        self.ep_out = None
+        self._discover_mtp_endpoints()
+
+    def _discover_mtp_endpoints(self):
+        buf = ctypes.create_string_buffer(512)
+        r = self.lib.libusb_control_transfer(self.h, 0x80, 6, 0x0200, 0, buf, 512, 1000)
+        if r <= 0:
+            return
+        data = buf.raw[:r]
+        i = 0
+        cur_iface = 0
+        cur_is_mtp = False
+        while i < len(data):
+            length = data[i]
+            if length == 0 or i + length > len(data):
+                break
+            dtype = data[i + 1]
+            if dtype == 4 and length >= 9:  # Interface descriptor
+                cur_iface = data[i + 2]
+                cur_is_mtp = (data[i + 5] == 0x06)  # Still Image / MTP class
+                if cur_is_mtp:
+                    self.mtp_iface = cur_iface
+            elif dtype == 5 and length >= 7 and cur_is_mtp:  # Endpoint descriptor
+                addr = data[i + 2]
+                attr = data[i + 3] & 3
+                if attr == 2:  # BULK
+                    if addr & 0x80:
+                        self.ep_in = addr
+                    else:
+                        self.ep_out = addr
+            i += length
+
+    def close(self):
+        if self.claimed:
+            self.lib.libusb_release_interface(self.h, self.mtp_iface)
+        self.lib.libusb_close(self.h)
+        self.lib.libusb_exit(self.ctx)
+
+    # --- AOA 2.0 HID Keyboard ---
+    def _ctrl(self, req, val, idx, data=b""):
+        buf = ctypes.create_string_buffer(data, len(data)) if data else None
+        r = self.lib.libusb_control_transfer(self.h, REQ_TYPE_OUT, req, val, idx, buf, len(data), 1000)
+        if r < 0:
+            raise RuntimeError(f"AOA control_transfer req={req} failed: {r}")
+        return r
+
+    def send_keys(self, tokens):
+        kb_id = 1
+        try:
+            self._ctrl(ACCESSORY_UNREGISTER_HID, kb_id, 0)
+        except Exception:
+            pass
+        self._ctrl(ACCESSORY_REGISTER_HID, kb_id, len(KEYBOARD_REPORT_DESC))
+        self._ctrl(ACCESSORY_SET_HID_REPORT_DESC, kb_id, 0, KEYBOARD_REPORT_DESC)
+        time.sleep(0.4)
+
+        def report(mod, key):
+            self._ctrl(ACCESSORY_SEND_HID_EVENT, kb_id, 0, bytes([mod, 0, key, 0, 0, 0, 0, 0]))
+
+        def tap(key_name, mod=0, delay=0.15):
+            code = KEY_MAP[key_name.lower()]
+            report(mod, code)
+            time.sleep(0.05)
+            report(0, 0)
+            time.sleep(delay)
+
+        try:
+            for tok in tokens:
+                if tok.startswith("sleep:"):
+                    time.sleep(float(tok.split(":", 1)[1]))
+                elif tok.startswith("text:"):
+                    for ch in tok.split(":", 1)[1]:
+                        if ch.isupper():
+                            tap(ch.lower(), mod=MOD_SHIFT, delay=0.08)
+                        else:
+                            tap(ch, delay=0.08)
+                elif "+" in tok:
+                    parts = tok.lower().split("+")
+                    mod = 0
+                    for p in parts[:-1]:
+                        if p == "meta":
+                            mod |= MOD_META
+                        elif p == "ctrl":
+                            mod |= MOD_CTRL
+                        elif p == "alt":
+                            mod |= MOD_ALT
+                        elif p == "shift":
+                            mod |= MOD_SHIFT
+                    tap(parts[-1], mod=mod, delay=0.45)
+                elif "*" in tok:
+                    k, n = tok.split("*", 1)
+                    for _ in range(int(n)):
+                        tap(k, delay=0.06)
+                else:
+                    tap(tok, delay=0.35)
+        finally:
+            try:
+                self._ctrl(ACCESSORY_UNREGISTER_HID, kb_id, 0)
+            except Exception:
+                pass
+
+    # --- Raw MTP over Bulk Endpoints ---
+    def _bulk_out(self, data):
+        tx = ctypes.c_int(0)
+        r = self.lib.libusb_bulk_transfer(self.h, self.ep_out, data, len(data), ctypes.byref(tx), 5000)
+        if r != 0:
+            raise RuntimeError(f"MTP bulk_out failed: {r}")
+
+    def _bulk_read_packet(self):
+        chunk_size = 65536
+        buf = ctypes.create_string_buffer(chunk_size)
+        rx = ctypes.c_int(0)
+        r = self.lib.libusb_bulk_transfer(self.h, self.ep_in, buf, chunk_size, ctypes.byref(rx), 10000)
+        if r != 0:
+            raise RuntimeError(f"MTP bulk_in header failed: {r}")
+        data = bytearray(buf.raw[: rx.value])
+        if len(data) < 12:
+            raise RuntimeError(f"Short MTP packet: {len(data)} bytes")
+        plen, ptype, pcode, ptx = struct.unpack_from("<IHHI", data, 0)
+        while len(data) < plen:
+            r = self.lib.libusb_bulk_transfer(self.h, self.ep_in, buf, chunk_size, ctypes.byref(rx), 10000)
+            if r != 0:
+                raise RuntimeError(f"MTP bulk_in continuation failed: {r}")
+            data.extend(buf.raw[: rx.value])
+        return ptype, pcode, ptx, bytes(data[12:plen])
+
+    def mtp_cmd(self, code, params=()):
+        txid = self.txid
+        self.txid += 1
+        plen = 12 + 4 * len(params)
+        pkt = struct.pack("<IHHI" + "I" * len(params), plen, 1, code, txid, *params)
+        self._bulk_out(pkt)
+        ptype, pcode, ptx, payload = self._bulk_read_packet()
+        data = b""
+        if ptype == 2:  # DATA phase
+            data = payload
+            ptype, pcode, ptx, payload = self._bulk_read_packet()
+        if ptype != 3:
+            raise RuntimeError(f"Unexpected MTP packet type {ptype}, code 0x{pcode:04x}")
+        return pcode, data
+
+    @staticmethod
+    def _parse_u32_array(data):
+        if len(data) < 4:
+            return []
+        n = struct.unpack_from("<I", data, 0)[0]
+        return list(struct.unpack_from("<" + "I" * n, data, 4))
+
+    @staticmethod
+    def _parse_mtp_string(data, offset):
+        nchars = data[offset]
+        if nchars == 0:
+            return "", offset + 1
+        raw = data[offset + 1 : offset + 1 + nchars * 2]
+        return raw.decode("utf-16le", errors="ignore").rstrip("\x00"), offset + 1 + nchars * 2
+
+    def _get_object_filename(self, handle):
+        code, data = self.mtp_cmd(0x9803, (handle, 0xDC07))
+        if code == 0x2001 and len(data) > 0:
+            name, _ = self._parse_mtp_string(data, 0)
+            return name
+        code, data = self.mtp_cmd(0x1008, (handle,))
+        if code == 0x2001 and len(data) > 52:
+            name, _ = self._parse_mtp_string(data, 52)
+            return name
+        return ""
+
+    def _open_mtp_screenshots(self):
+        if not self.ep_in or not self.ep_out:
+            raise RuntimeError("No MTP Bulk IN/OUT endpoints found on this USB device.")
+        if not self.claimed:
+            r = self.lib.libusb_claim_interface(self.h, self.mtp_iface)
+            if r != 0:
+                raise RuntimeError(
+                    f"claim_interface({self.mtp_iface}) failed: {r}. "
+                    "Ensure WinUSB is bound via Zadig."
+                )
+            self.claimed = True
+        code, _ = self.mtp_cmd(0x1002, (1,))
+        if code not in (0x2001, 0x201E):
+            raise RuntimeError(f"MTP OpenSession failed: 0x{code:04x}")
+
+        code, data = self.mtp_cmd(0x1004)
+        storages = self._parse_u32_array(data)
+        if not storages:
+            raise RuntimeError(
+                "No MTP storage exposed — the phone may still be locked or in Charging Only mode."
+            )
+        sid = storages[0]
+
+        # Locate Pictures/Screenshots (fallback: DCIM/Screenshots)
+        code, data = self.mtp_cmd(0x1007, (sid, 0x0000, 0xFFFFFFFF))
+        root_handles = self._parse_u32_array(data)
+        root_map = {self._get_object_filename(h): h for h in root_handles}
+
+        ss_handle = None
+        for parent_name in ("Pictures", "DCIM"):
+            if parent_name in root_map:
+                code, data = self.mtp_cmd(0x1007, (sid, 0x0000, root_map[parent_name]))
+                for h in self._parse_u32_array(data):
+                    if self._get_object_filename(h) in ("Screenshots", "Screenshot"):
+                        ss_handle = h
+                        break
+            if ss_handle:
+                break
+
+        if not ss_handle:
+            raise RuntimeError("Could not find Pictures/Screenshots or DCIM/Screenshots folder.")
+
+        code, data = self.mtp_cmd(0x1007, (sid, 0x0000, ss_handle))
+        return self._parse_u32_array(data)
+
+    def _close_mtp(self):
+        try:
+            self.mtp_cmd(0x1003)
+        except Exception:
+            pass
+        if self.claimed:
+            self.lib.libusb_release_interface(self.h, self.mtp_iface)
+            self.claimed = False
+
+    def pull_handle(self, handle, out_path):
+        name = self._get_object_filename(handle)
+        code, img_bytes = self.mtp_cmd(0x1009, (handle,))
+        if code != 0x2001:
+            raise RuntimeError(f"MTP GetObject failed: 0x{code:04x}")
+        out_dir = os.path.dirname(os.path.abspath(out_path))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        with open(out_path, "wb") as f:
+            f.write(img_bytes)
+        print(f"Pulled {name} (handle=0x{handle:x}, {len(img_bytes)} bytes) -> {out_path}")
+
+    def do_and_snap(self, tokens, out_path):
+        try:
+            before_set = set(self._open_mtp_screenshots())
+            print(f"Screenshots before: {len(before_set)}")
+        finally:
+            self._close_mtp()
+
+        self.send_keys(tokens + ["sleep:0.8", "prtsc", "sleep:2.5"])
+
+        try:
+            after_set = set(self._open_mtp_screenshots())
+            new_handles = sorted(after_set - before_set)
+            print(f"Screenshots after:  {len(after_set)} (new: {[hex(x) for x in new_handles]})")
+            if not new_handles:
+                raise RuntimeError(
+                    "No new screenshot saved! The phone may be asleep or showing a FLAG_SECURE "
+                    "(password/lock) screen. Try `keys left` or `do meta+enter meta+i`."
+                )
+            self.pull_handle(new_handles[-1], out_path)
+        finally:
+            self._close_mtp()
+
+
+def parse_hex_or_int(val):
+    return int(val, 0)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Android Black-Screen Rescue Bridge (AOA 2.0 HID + Raw MTP)"
+    )
+    parser.add_argument("--vid", type=parse_hex_or_int, help="USB Vendor ID (e.g. 0x0E8D)")
+    parser.add_argument("--pid", type=parse_hex_or_int, help="USB Product ID (e.g. 0x2008)")
+    parser.add_argument("--libusb", help="Explicit path to libusb-1.0.dll / .so / .dylib")
+    parser.add_argument("--out", default="latest.png", help="Output PNG path (default: latest.png)")
+    parser.add_argument(
+        "command",
+        choices=["list", "unlock", "snap", "do", "keys", "approve-rsa"],
+        help="Action to perform",
+    )
+    parser.add_argument("args", nargs="*", help="Command arguments (e.g. key tokens or password)")
+    ns = parser.parse_args()
+
+    lib_path = find_libusb(ns.libusb)
+    lib = load_libusb(lib_path)
+
+    if ns.command == "list":
+        print(f"Using libusb: {lib_path}")
+        for vid, pid, cls in list_usb_devices(lib):
+            tag = "  <-- likely Android" if vid in ANDROID_VIDS else ""
+            print(f"  VID=0x{vid:04X}  PID=0x{pid:04X}  class=0x{cls:02X}{tag}")
+        return
+
+    if ns.command == "approve-rsa":
+        print("Step 1: Starting ADB server to trigger the RSA debugging dialog...")
+        subprocess.run(["adb", "start-server"], check=False)
+        time.sleep(3.0)
+        print("Step 2: Stopping ADB server so libusb can open the device (dialog stays on screen)...")
+        subprocess.run(["adb", "kill-server"], check=False)
+        time.sleep(0.5)
+        vid, pid = (ns.vid, ns.pid) if (ns.vid and ns.pid) else auto_detect_device(lib)
+        bridge = PhoneBridge(lib, vid, pid)
+        try:
+            # Tab -> Cancel, Up -> Always allow checkbox, Space -> check, Down -> Cancel, Right -> Allow, Enter
+            bridge.send_keys(["tab", "up", "space", "down", "right", "enter"])
+            print("Step 3: Sent 'Always allow' + 'Allow' keystrokes!")
+        finally:
+            bridge.close()
+        time.sleep(2.0)
+        subprocess.run(["adb", "devices", "-l"], check=False)
+        return
+
+    vid, pid = (ns.vid, ns.pid) if (ns.vid and ns.pid) else auto_detect_device(lib)
+    bridge = PhoneBridge(lib, vid, pid)
+    try:
+        if ns.command == "unlock":
+            if not ns.args:
+                raise SystemExit("Usage: python phone_bridge.py unlock <password_or_pin>")
+            pw = ns.args[0]
+            # Wake screen -> open prompt -> backspace*12 clears any accidental leading space -> type pw -> enter
+            bridge.send_keys(["space", "sleep:0.8", "space", "sleep:0.8", "backspace*12", f"text:{pw}", "enter"])
+            print("Unlock sequence sent.")
+        elif ns.command == "keys":
+            bridge.send_keys(ns.args)
+            print("Keys sent:", ns.args)
+        elif ns.command == "snap":
+            bridge.do_and_snap([], ns.out)
+        elif ns.command == "do":
+            bridge.do_and_snap(ns.args, ns.out)
+    finally:
+        bridge.close()
+
+
+if __name__ == "__main__":
+    main()

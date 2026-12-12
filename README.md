@@ -1,0 +1,182 @@
+# Android Black-Screen Rescue (No ADB, No HDMI, No TalkBack)
+
+**Recover data and enable Developer Options + USB Debugging on an Android phone with a completely black/dead screen — even when USB Debugging was NEVER turned on, TalkBack is off, and the phone has no USB-C HDMI output.**
+
+> Built and battle-tested live on a dead-screen **CMF by Nothing Phone 1 (Nothing OS 4.1 / Android 16, USB 2.0, no DP Alt Mode)** — went from 100% blind to full `scrcpy` live mirroring and a complete 40 GB backup with zero data loss.
+
+---
+
+## How the Trick Works
+
+Normally, recovering a dead-screen Android phone without USB Debugging is a catch-22:
+- **`scrcpy` mirroring** requires **USB Debugging (ADB)** to already be ON.
+- **`scrcpy --otg`** works without ADB, but it is **strictly input-only** (you are completely blind).
+- **Windows MTP (WPD)** lets you browse `Pictures/Screenshots`, but it blocks `libusb` / OTG access.
+
+### The Breakthrough: Dual-Channel `AOA 2.0 HID` + `Raw MTP` over One `libusb` Handle
+
+`phone_bridge.py` talks to **two USB protocols over the exact same `libusb` (`WinUSB`) handle** using zero third-party Python packages:
+
+```
+┌──────────────────────────────────────────────────────────┐
+│                     phone_bridge.py                      │
+│                (Python stdlib + libusb-1.0)              │
+├────────────────────────────┬─────────────────────────────┤
+│  Control Endpoint 0 (AOA)  │  Bulk IN/OUT (Raw MTP/PTP)  │
+│  • Registers virtual USB   │  • Lists Pictures/          │
+│    HID keyboard            │    Screenshots handles      │
+│  • Sends Meta+I, Tab,      │  • Diffs handles before &   │
+│    Arrows, Enter, text     │    after PrintScreen        │
+│  • Sends PrintScreen (0x46)│  • Pulls the brand-new PNG  │
+│    (never intercepted by   │    in ~1 second!            │
+│    Windows!)               │                             │
+└────────────────────────────┴─────────────────────────────┘
+                             │
+                             ▼
+            [ Any Vision-Capable AI Agent or You ]
+        Looks at `latest.png` → decides next keystrokes →
+    Enables Developer Options → USB Debugging → Approves RSA →
+              Full `scrcpy` live mirror + ADB backup!
+```
+
+---
+
+## Prerequisites
+
+1. **Python 3.8+** (no `pip install` needed — uses only standard library + `ctypes`).
+2. **[scrcpy](https://github.com/Genymobile/scrcpy)** installed (provides both `adb` and `libusb-1.0.dll` on Windows):
+   ```powershell
+   winget install Genymobile.scrcpy
+   ```
+3. **Phone must be in MTP / File Transfer mode** once unlocked (most Android phones expose MTP once unlocked, or if MTP was your default USB mode).
+4. **Windows only — [Zadig](https://zadig.akeo.ie/):**
+   - Connect your phone via USB.
+   - Open **Zadig** as Administrator → **Options → List All Devices**.
+   - Select your phone (e.g. `A015`, `MTP USB Device`, etc.) and replace its driver with **WinUSB**.
+   - *(On Linux/macOS, `libusb-1.0` works natively without Zadig — just install `libusb` via `apt`/`brew`.)*
+5. **(Recommended) A vision-capable AI coding agent** — e.g. **Google Antigravity**, **Claude Code**, **Cursor**, **Gemini CLI**, or **Codex** — so the AI can literally look at `latest.png` after every step and navigate your exact phone's Settings UI for you!
+
+---
+
+## Fastest Method: Let a Vision-Capable AI Agent Do It for You
+
+Instead of manually guessing menu positions on your phone brand's Settings layout, hand this repo to any **vision-capable AI coding agent** (one that can run terminal commands and view image files):
+
+1. Clone or download this repository and open it in your AI agent.
+2. Copy the prompt from **[`AI_AGENT_PROMPT.md`](./AI_AGENT_PROMPT.md)**, fill in your phone's lock screen password/PIN and phone model, and paste it to the AI agent.
+3. The AI agent will:
+   - Run `python phone_bridge.py unlock <your_password>`
+   - Run `python phone_bridge.py do meta+i` and inspect `latest.png`
+   - Visually navigate your exact OEM Settings (**About phone → Build number ×8 → confirm password → System → Developer options → USB debugging → OK**)
+   - Run `python phone_bridge.py approve-rsa` to check **Always allow from this computer** and click **Allow**
+   - Launch **`scrcpy`** so your live phone screen pops up on your computer!
+
+---
+
+## Manual Step-by-Step Guide (No AI Required)
+
+### Step 1: Detect your phone
+```bash
+python phone_bridge.py list
+```
+Look for the line marked `<-- likely Android` (e.g. `VID=0x0E8D PID=0x2008`). `phone_bridge.py` auto-detects it, or you can pass `--vid 0x0E8D --pid 0x2008` explicitly.
+
+### Step 2: Unlock your phone
+```bash
+python phone_bridge.py unlock YOUR_PASSWORD_OR_PIN
+```
+> **Why this works reliably:** It sends `Space` → `Space` → `Backspace × 12` (clears any accidental leading space if the screen was already awake) → types your password → `Enter`.
+
+### Step 3: Open Android Settings and take a live screenshot
+```bash
+python phone_bridge.py do meta+i sleep:1.2
+```
+Open **`latest.png`** in the current folder — you can now **see your phone's screen**!
+
+### Step 4: Navigate to Build Number & enable Developer Options
+Use `do` to send keyboard navigation keys and immediately capture a fresh `latest.png`:
+
+```bash
+# Example: scroll to the bottom of Settings (About phone)
+python phone_bridge.py do tab*2 down*25
+
+# Open the highlighted item
+python phone_bridge.py do enter sleep:0.8
+
+# Tap Build number 8 times and confirm your lock screen password
+python phone_bridge.py do tab down enter*8 sleep:1.2 text:YOUR_PASSWORD enter sleep:1.0
+```
+Open `latest.png` after each step until you see **"You are now a developer!"**.
+
+### Step 5: Turn on USB Debugging
+Navigate to **Settings → System → Developer options → USB debugging**:
+```bash
+# Example: toggle USB debugging ON (opens the "Allow USB debugging?" dialog)
+python phone_bridge.py do down*7 enter sleep:0.8
+```
+Once `latest.png` shows the **"Allow USB debugging?"** confirmation dialog, use **`keys`** (not `do`, because USB will re-enumerate with ADB enabled right when you click OK):
+```bash
+python phone_bridge.py keys tab right enter
+```
+Check that ADB now sees your phone:
+```bash
+adb devices -l
+# Expected: <SERIAL>   unauthorized
+```
+
+### Step 6: Approve the RSA "Allow USB debugging?" popup
+```bash
+python phone_bridge.py approve-rsa
+```
+This automatically:
+1. Runs `adb start-server` (triggers the RSA prompt on the phone).
+2. Runs `adb kill-server` (releases the USB handle so `libusb` can open the new MTP+ADB PID while the RSA dialog stays on screen).
+3. Sends `tab` → `up` → `space` (checks *Always allow from this computer*) → `down` → `right` → `enter` (*Allow*).
+4. Runs `adb devices -l` — your phone should now show **`device`**!
+
+### Step 7: Launch `scrcpy` and back up your data!
+```bash
+scrcpy
+```
+Your dead-screen phone is now **live on your monitor** with full mouse & keyboard control! You can also back up everything at full USB speed with `adb pull`:
+```bash
+adb pull -a /storage/emulated/0/DCIM/Camera ./backup/Camera
+adb pull -a /storage/emulated/0/Pictures/Screenshots ./backup/Screenshots
+```
+
+---
+
+## Command Reference
+
+| Command | Description |
+|---|---|
+| `python phone_bridge.py list` | List connected USB devices (`VID:PID`) and show detected `libusb` path |
+| `python phone_bridge.py unlock <pw>` | Wake screen, clear leading spaces, type password/PIN, press Enter |
+| `python phone_bridge.py snap` | Press `PrintScreen` over AOA HID and pull the new screenshot to `latest.png` |
+| `python phone_bridge.py do <tokens...>` | Send keys/text, press `PrintScreen`, and pull `latest.png` |
+| `python phone_bridge.py keys <tokens...>` | Send raw AOA HID keys only (no MTP screenshot pull) |
+| `python phone_bridge.py approve-rsa` | Trigger RSA dialog, release ADB, check *Always allow* + click *Allow*, verify `adb devices` |
+
+### Supported Key Tokens
+- Single keys: `enter`, `esc`, `tab`, `space`, `backspace`, `up`, `down`, `left`, `right`, `home`, `end`, `pgup`, `pgdn`, `prtsc`
+- Combos: `meta+i` (Settings), `meta+enter` (Home), `shift+tab`, `ctrl+a`
+- Repeats: `down*25`, `tab*4`, `enter*8`, `backspace*12`
+- Typing text: `text:hello`
+- Pauses: `sleep:1.0`
+
+---
+
+## Troubleshooting & Hard-Won Gotchas
+
+- **`No new screenshot saved!`:** Android blocks `PrintScreen` on `FLAG_SECURE` screens (lock screen, password prompts, banking apps) or when the display is asleep. Send `do left` to wake the screen, or `do meta+enter sleep:0.5 meta+i` to escape a secure screen back to Settings.
+- **Plain `scrcpy --otg` picks your laptop webcam instead of your phone:** Always pass `-s <serial>` to `scrcpy --otg`, or use `phone_bridge.py` directly.
+- **`Could not open USB device` during RSA approval:** `adb.exe` holds an exclusive handle on the ADB interface while running. That's why `approve-rsa` runs `adb kill-server` right before sending the AOA HID keys (the RSA dialog remains on screen after `adb kill-server`).
+- **Focus resets between `phone_bridge.py` runs:** Unregistering the virtual HID keyboard causes Android to clear focus. Always combine your navigation + `enter` in the **same** `do` command (e.g., `do tab*2 down*25 enter`).
+- **Settings Search doesn't find "Build number":** Some OEMs (like Nothing OS) don't index `Build number` in Settings Search. Navigate via **Settings → About phone → Software info / OS banner → Build number** instead.
+- **Black screen in `scrcpy` on Hidden Apps / Banking Apps:** That is Android's `FLAG_SECURE` working as intended. You can still type your password blindly into the black `scrcpy` window and press `Enter` to unlock it.
+
+---
+
+## License
+
+MIT — use freely to rescue your phone and help others do the same.
