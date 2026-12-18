@@ -41,6 +41,17 @@ Normally, recovering a dead-screen Android phone without USB Debugging is a catc
 
 ---
 
+## Limitations & Compatibility
+
+Before trying this, keep a few real-world Android security limits in mind:
+
+- **Before First Unlock (BFU) after a reboot varies by brand:** Some manufacturers (notably **Samsung One UI** and newer **Google Pixels**) block USB accessories/data after a reboot until the phone is unlocked once. On those devices, this method only works if the phone is **still powered on / already unlocked once (AFU)**. Many other devices (e.g. Nothing/CMF, Poco, Xiaomi, MediaTek phones) still allow USB HID keyboards.
+- **PIN / Password vs. Pattern lock:** `phone_bridge.py unlock` uses a virtual keyboard, so it works for **PINs and text passwords**, not 3×3 **pattern locks**. For a pattern lock, unlock using a working **fingerprint sensor** (if AFU) or blind mouse drag via `scrcpy --otg`, then use `phone_bridge.py` for the rest.
+- **MTP storage required for live screenshots:** The `PrintScreen` + raw MTP screenshot pull (`latest.png`) requires the phone to expose MTP storage once unlocked. If your phone defaults to **Charging only** and doesn't expose MTP, you can still send AOA HID keyboard shortcuts (`keys`), but you won't get live screenshots until MTP is active.
+- **Secure screens (`FLAG_SECURE`):** Android blocks `PrintScreen` on lock screens, password prompts, and banking apps — this is standard Android security.
+
+---
+
 ## Prerequisites
 
 1. **Python 3.8+** (no `pip install` needed — uses only standard library + `ctypes`).
