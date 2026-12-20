@@ -46,9 +46,10 @@ Normally, recovering a dead-screen Android phone without USB Debugging is a catc
 Before trying this, keep a few real-world Android security limits in mind:
 
 - **Before First Unlock (BFU) after a reboot varies by brand:** Some manufacturers (notably **Samsung One UI** and newer **Google Pixels**) block USB accessories/data after a reboot until the phone is unlocked once. On those devices, this method only works if the phone is **still powered on / already unlocked once (AFU)**. Many other devices (e.g. Nothing/CMF, Poco, Xiaomi, MediaTek phones) still allow USB HID keyboards.
-- **PIN / Password vs. Pattern lock:** `phone_bridge.py unlock` uses a virtual keyboard, so it works automatically for **PINs and text passwords**. For 3×3 **pattern locks**, use the interactive AOA HID mouse mode (`python phone_bridge.py aim` — inspired by `u/InsaneNutter`!) or a working **fingerprint sensor** (if AFU), then use `phone_bridge.py` for the rest.
-- **MTP storage required for live screenshots:** The `PrintScreen` + raw MTP screenshot pull (`latest.png`) requires the phone to expose MTP storage once unlocked. If your phone defaults to **Charging only** and doesn't expose MTP, you can still send AOA HID keyboard shortcuts (`keys`), but you won't get live screenshots until MTP is active.
-- **Secure screens (`FLAG_SECURE`):** Android blocks `PrintScreen` on lock screens, password prompts, and banking apps — this is standard Android security.
+- **PIN / Password vs. Pattern lock:** `phone_bridge.py unlock` uses a virtual keyboard, so it works automatically for **PINs and text passwords**. For 3×3 **pattern locks**, use the interactive AOA HID mouse mode (`python phone_bridge.py aim` — inspired by `u/InsaneNutter`, live-tested on a real phone!) or a working **fingerprint sensor** (if AFU).
+- **No screenshots while locked (`FLAG_SECURE` + locked MTP):** Android blocks both `PrintScreen` (`FLAG_SECURE`) and MTP storage while the phone is locked (including on the PIN/password/pattern screen). That means no script or AI can see the lock screen or pattern grid *before* unlocking — live screenshots start working once the phone is unlocked and exposing MTP.
+- **MTP storage required for live screenshots:** The `PrintScreen` + raw MTP screenshot pull (`latest.png`) requires the phone to be in **File transfer (MTP)** mode once unlocked. If your phone defaults to **Charging only** (MTP times out with `-7`), you can still send AOA HID keyboard/mouse input, but you won't get live screenshots until USB mode is switched to File transfer.
+- **Other secure screens (`FLAG_SECURE`):** Banking apps, password prompts, and hidden-app unlock dialogs also block `PrintScreen` — this is standard Android security.
 
 ---
 
