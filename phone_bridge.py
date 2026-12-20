@@ -359,7 +359,7 @@ class PhoneBridge:
             pass
         self._ctrl(ACCESSORY_REGISTER_HID, kb_id, len(KEYBOARD_REPORT_DESC))
         self._ctrl(ACCESSORY_SET_HID_REPORT_DESC, kb_id, 0, KEYBOARD_REPORT_DESC)
-        time.sleep(0.4)
+        time.sleep(1.2)
 
         def report(mod, key):
             self._ctrl(ACCESSORY_SEND_HID_EVENT, kb_id, 0, bytes([mod, 0, key, 0, 0, 0, 0, 0]))
@@ -417,7 +417,7 @@ class PhoneBridge:
                 pass
             self._ctrl(ACCESSORY_REGISTER_HID, hid_id, len(desc))
             self._ctrl(ACCESSORY_SET_HID_REPORT_DESC, hid_id, 0, desc)
-        time.sleep(0.4)
+        time.sleep(1.2)
 
         def send_mouse(buttons, dx, dy):
             dx = max(-127, min(127, int(dx)))
