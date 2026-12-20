@@ -16,6 +16,7 @@ How it works:
 Usage:
   python phone_bridge.py list
   python phone_bridge.py unlock <password>
+  python phone_bridge.py aim
   python phone_bridge.py snap
   python phone_bridge.py do meta+i sleep:1.0 tab enter
   python phone_bridge.py keys tab right enter
@@ -64,6 +65,36 @@ KEYBOARD_REPORT_DESC = bytes([
     0x19, 0x00,  #   Usage Minimum (0)
     0x29, 0x65,  #   Usage Maximum (101)
     0x81, 0x00,  #   Input (Data, Array) - 6 keycodes
+    0xC0,        # End Collection
+])
+
+# Standard USB Boot Mouse HID Report Descriptor (3-byte report: buttons, dx, dy)
+MOUSE_REPORT_DESC = bytes([
+    0x05, 0x01,  # Usage Page (Generic Desktop)
+    0x09, 0x02,  # Usage (Mouse)
+    0xA1, 0x01,  # Collection (Application)
+    0x09, 0x01,  #   Usage (Pointer)
+    0xA1, 0x00,  #   Collection (Physical)
+    0x05, 0x09,  #     Usage Page (Buttons)
+    0x19, 0x01,  #     Usage Minimum (1)
+    0x29, 0x03,  #     Usage Maximum (3)
+    0x15, 0x00,  #     Logical Minimum (0)
+    0x25, 0x01,  #     Logical Maximum (1)
+    0x95, 0x03,  #     Report Count (3)
+    0x75, 0x01,  #     Report Size (1)
+    0x81, 0x02,  #     Input (Data, Var, Abs) - 3 buttons
+    0x95, 0x01,  #     Report Count (1)
+    0x75, 0x05,  #     Report Size (5)
+    0x81, 0x01,  #     Input (Constant) - 5-bit padding
+    0x05, 0x01,  #     Usage Page (Generic Desktop)
+    0x09, 0x30,  #     Usage (X)
+    0x09, 0x31,  #     Usage (Y)
+    0x15, 0x81,  #     Logical Minimum (-127)
+    0x25, 0x7F,  #     Logical Maximum (127)
+    0x75, 0x08,  #     Report Size (8)
+    0x95, 0x02,  #     Report Count (2)
+    0x81, 0x06,  #     Input (Data, Var, Rel) - X, Y relative
+    0xC0,        #   End Collection
     0xC0,        # End Collection
 ])
 
@@ -375,6 +406,104 @@ class PhoneBridge:
             except Exception:
                 pass
 
+    def run_aim_mode(self, step=25):
+        """Interactive AOA HID Mouse + Keyboard mode for pattern unlock (inspired by u/InsaneNutter)."""
+        kb_id = 1
+        mouse_id = 2
+        for hid_id, desc in ((kb_id, KEYBOARD_REPORT_DESC), (mouse_id, MOUSE_REPORT_DESC)):
+            try:
+                self._ctrl(ACCESSORY_UNREGISTER_HID, hid_id, 0)
+            except Exception:
+                pass
+            self._ctrl(ACCESSORY_REGISTER_HID, hid_id, len(desc))
+            self._ctrl(ACCESSORY_SET_HID_REPORT_DESC, hid_id, 0, desc)
+        time.sleep(0.4)
+
+        def send_mouse(buttons, dx, dy):
+            dx = max(-127, min(127, int(dx)))
+            dy = max(-127, min(127, int(dy)))
+            self._ctrl(ACCESSORY_SEND_HID_EVENT, mouse_id, 0, struct.pack("<Bbb", buttons, dx, dy))
+
+        def tap_key(code):
+            self._ctrl(ACCESSORY_SEND_HID_EVENT, kb_id, 0, bytes([0, 0, code, 0, 0, 0, 0, 0]))
+            time.sleep(0.05)
+            self._ctrl(ACCESSORY_SEND_HID_EVENT, kb_id, 0, bytes(8))
+
+        def read_char():
+            if platform.system() == "Windows":
+                import msvcrt
+                ch = msvcrt.getch()
+                return ch.decode("utf-8", errors="ignore").lower()
+            import termios
+            import tty
+            fd = sys.stdin.fileno()
+            old = termios.tcgetattr(fd)
+            try:
+                tty.setraw(fd)
+                return sys.stdin.read(1).lower()
+            finally:
+                termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+        holding = False
+        print(
+            "\n=== Interactive AOA Mouse / Pattern Unlock Mode ===\n"
+            "  w/a/s/d : move up / left / down / right\n"
+            "  q/e/z/c : move diagonally (UL / UR / DL / DR)\n"
+            "  space   : press / release left mouse button (for dragging pattern)\n"
+            "  u       : swipe up (to reveal lock screen pattern grid)\n"
+            "  k       : wake screen (sends Space keypress)\n"
+            "  + / -   : increase / decrease step size (current: %dpx)\n"
+            "  x       : quit\n" % step
+        )
+
+        dirs = {
+            "w": (0, -1), "s": (0, 1), "a": (-1, 0), "d": (1, 0),
+            "q": (-1, -1), "e": (1, -1), "z": (-1, 1), "c": (1, 1),
+        }
+
+        try:
+            while True:
+                ch = read_char()
+                if ch in ("x", "\x03"):  # x or Ctrl+C
+                    break
+                elif ch in dirs:
+                    mx, my = dirs[ch]
+                    send_mouse(1 if holding else 0, mx * step, my * step)
+                elif ch == " ":
+                    holding = not holding
+                    send_mouse(1 if holding else 0, 0, 0)
+                    print(f"Mouse button: {'[HOLDING]' if holding else '[RELEASED]'}")
+                elif ch == "k":
+                    tap_key(KEY_MAP["space"])
+                    print("Sent wake keypress (Space).")
+                elif ch == "u":
+                    # Swipe up from lower area to reveal pattern grid
+                    send_mouse(0, 0, 0)
+                    send_mouse(1, 0, 0)
+                    for _ in range(12):
+                        send_mouse(1, 0, -40)
+                        time.sleep(0.015)
+                    send_mouse(0, 0, 0)
+                    holding = False
+                    print("Sent swipe-up gesture.")
+                elif ch in ("+", "="):
+                    step = min(100, step + 5)
+                    print(f"Step size: {step}px")
+                elif ch == "-":
+                    step = max(5, step - 5)
+                    print(f"Step size: {step}px")
+        finally:
+            try:
+                send_mouse(0, 0, 0)
+            except Exception:
+                pass
+            for hid_id in (kb_id, mouse_id):
+                try:
+                    self._ctrl(ACCESSORY_UNREGISTER_HID, hid_id, 0)
+                except Exception:
+                    pass
+            print("Exited aim mode cleanly.")
+
     # --- Raw MTP over Bulk Endpoints ---
     def _bulk_out(self, data):
         tx = ctypes.c_int(0)
@@ -544,7 +673,7 @@ def main():
     parser.add_argument("--out", default="latest.png", help="Output PNG path (default: latest.png)")
     parser.add_argument(
         "command",
-        choices=["list", "unlock", "snap", "do", "keys", "approve-rsa"],
+        choices=["list", "unlock", "aim", "snap", "do", "keys", "approve-rsa"],
         help="Action to perform",
     )
     parser.add_argument("args", nargs="*", help="Command arguments (e.g. key tokens or password)")
@@ -589,6 +718,9 @@ def main():
             # Wake screen -> open prompt -> backspace*12 clears any accidental leading space -> type pw -> enter
             bridge.send_keys(["space", "sleep:0.8", "space", "sleep:0.8", "backspace*12", f"text:{pw}", "enter"])
             print("Unlock sequence sent.")
+        elif ns.command == "aim":
+            step = int(ns.args[0]) if ns.args else 25
+            bridge.run_aim_mode(step=step)
         elif ns.command == "keys":
             bridge.send_keys(ns.args)
             print("Keys sent:", ns.args)

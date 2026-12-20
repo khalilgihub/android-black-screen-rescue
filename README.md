@@ -46,7 +46,7 @@ Normally, recovering a dead-screen Android phone without USB Debugging is a catc
 Before trying this, keep a few real-world Android security limits in mind:
 
 - **Before First Unlock (BFU) after a reboot varies by brand:** Some manufacturers (notably **Samsung One UI** and newer **Google Pixels**) block USB accessories/data after a reboot until the phone is unlocked once. On those devices, this method only works if the phone is **still powered on / already unlocked once (AFU)**. Many other devices (e.g. Nothing/CMF, Poco, Xiaomi, MediaTek phones) still allow USB HID keyboards.
-- **PIN / Password vs. Pattern lock:** `phone_bridge.py unlock` uses a virtual keyboard, so it works for **PINs and text passwords**, not 3×3 **pattern locks**. For a pattern lock, unlock using a working **fingerprint sensor** (if AFU) or blind mouse drag via `scrcpy --otg`, then use `phone_bridge.py` for the rest.
+- **PIN / Password vs. Pattern lock:** `phone_bridge.py unlock` uses a virtual keyboard, so it works automatically for **PINs and text passwords**. For 3×3 **pattern locks**, use the interactive AOA HID mouse mode (`python phone_bridge.py aim` — inspired by `u/InsaneNutter`!) or a working **fingerprint sensor** (if AFU), then use `phone_bridge.py` for the rest.
 - **MTP storage required for live screenshots:** The `PrintScreen` + raw MTP screenshot pull (`latest.png`) requires the phone to expose MTP storage once unlocked. If your phone defaults to **Charging only** and doesn't expose MTP, you can still send AOA HID keyboard shortcuts (`keys`), but you won't get live screenshots until MTP is active.
 - **Secure screens (`FLAG_SECURE`):** Android blocks `PrintScreen` on lock screens, password prompts, and banking apps — this is standard Android security.
 
@@ -93,10 +93,25 @@ python phone_bridge.py list
 Look for the line marked `<-- likely Android` (e.g. `VID=0x0E8D PID=0x2008`). `phone_bridge.py` auto-detects it, or you can pass `--vid 0x0E8D --pid 0x2008` explicitly.
 
 ### Step 2: Unlock your phone
+
+**For PIN or Password:**
 ```bash
 python phone_bridge.py unlock YOUR_PASSWORD_OR_PIN
 ```
 > **Why this works reliably:** It sends `Space` → `Space` → `Backspace × 12` (clears any accidental leading space if the screen was already awake) → types your password → `Enter`.
+
+**For Pattern Lock (3×3 grid) — Interactive AOA Mouse Mode** *(inspired by `u/InsaneNutter`)*:
+```bash
+python phone_bridge.py aim
+```
+Controls:
+- `w` / `a` / `s` / `d` — move cursor up / left / down / right
+- `q` / `e` / `z` / `c` — move diagonally
+- `space` — toggle left mouse button **PRESS / RELEASE** (to drag your pattern)
+- `u` — swipe up to reveal the pattern grid
+- `k` — wake screen (`Space` keypress)
+- `+` / `-` — adjust cursor step size (default `25px`)
+- `x` — quit cleanly
 
 ### Step 3: Open Android Settings and take a live screenshot
 ```bash
@@ -163,6 +178,7 @@ adb pull -a /storage/emulated/0/Pictures/Screenshots ./backup/Screenshots
 |---|---|
 | `python phone_bridge.py list` | List connected USB devices (`VID:PID`) and show detected `libusb` path |
 | `python phone_bridge.py unlock <pw>` | Wake screen, clear leading spaces, type password/PIN, press Enter |
+| `python phone_bridge.py aim [step]` | Interactive AOA HID mouse mode (`wasd`/`qezc`/`space`) for pattern locks |
 | `python phone_bridge.py snap` | Press `PrintScreen` over AOA HID and pull the new screenshot to `latest.png` |
 | `python phone_bridge.py do <tokens...>` | Send keys/text, press `PrintScreen`, and pull `latest.png` |
 | `python phone_bridge.py keys <tokens...>` | Send raw AOA HID keys only (no MTP screenshot pull) |
