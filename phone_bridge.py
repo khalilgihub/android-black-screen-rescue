@@ -95,6 +95,9 @@ PATTERN_BOUNCER_DELAY = 1.5  # extra settle time for pattern bouncer/grid transi
 DEFAULT_WAIT_TIMEOUT = 10.0  # seconds to poll for MTP storage after unlock
 MTP_WAIT_POLL_INTERVAL = 0.5  # seconds between MTP storage probes
 MTP_PROBE_TIMEOUT_MS = 1000  # short timeout so locked/Charging-only polls stay responsive
+MTP_DRAIN_TIMEOUT_MS = 20  # brief IN read timeout used to drop stale responses
+MTP_DRAIN_MAX_PACKETS = 64
+MTP_STALE_PACKET_LIMIT = 32
 LIBUSB_ERROR_TIMEOUT = -7
 
 # Standard USB Boot Keyboard HID Report Descriptor (8-byte report)
@@ -1129,6 +1132,44 @@ class PhoneBridge:
             data.extend(buf.raw[: rx.value])
         return ptype, pcode, ptx, bytes(data[12:plen])
 
+    def _drain_mtp_stale_packets(
+        self,
+        max_packets=MTP_DRAIN_MAX_PACKETS,
+        timeout_ms=MTP_DRAIN_TIMEOUT_MS,
+    ):
+        """Drop stale MTP IN packets left behind by an earlier timed-out transfer.
+
+        A timeout closes the session without consuming the device's late reply;
+        without draining it, the next session reads shifted responses from the
+        endpoint and reports a healthy unlocked phone as having no storage.
+        """
+        if not getattr(self, "ep_in", None):
+            return 0
+        buf = ctypes.create_string_buffer(65536)
+        drained = 0
+        while drained < max_packets:
+            rx = ctypes.c_int(0)
+            r = self.lib.libusb_bulk_transfer(
+                self.h, self.ep_in, buf, len(buf), ctypes.byref(rx), timeout_ms
+            )
+            if r == LIBUSB_ERROR_TIMEOUT:
+                break
+            if r != 0:
+                raise MtpTransportError(f"MTP bulk_in drain failed: {r}", r)
+            drained += 1
+        return drained
+
+    def _read_mtp_packet_for_txid(self, txid, timeout_ms):
+        """Read packets until the reply matching this transaction ID arrives."""
+        ptype = pcode = ptx = None
+        for _ in range(MTP_STALE_PACKET_LIMIT + 1):
+            ptype, pcode, ptx, payload = self._bulk_read_packet(timeout_ms=timeout_ms)
+            if ptx == txid:
+                return ptype, pcode, ptx, payload
+        raise RuntimeError(
+            f"Unexpected MTP transaction id 0x{ptx:08x} (expected 0x{txid:08x})"
+        )
+
     def mtp_cmd(self, code, params=(), timeout_ms=None):
         out_timeout_ms = 5000 if timeout_ms is None else timeout_ms
         in_timeout_ms = 10000 if timeout_ms is None else timeout_ms
@@ -1137,11 +1178,15 @@ class PhoneBridge:
         plen = 12 + 4 * len(params)
         pkt = struct.pack("<IHHI" + "I" * len(params), plen, 1, code, txid, *params)
         self._bulk_out(pkt, timeout_ms=out_timeout_ms)
-        ptype, pcode, ptx, payload = self._bulk_read_packet(timeout_ms=in_timeout_ms)
+        ptype, pcode, ptx, payload = self._read_mtp_packet_for_txid(
+            txid, timeout_ms=in_timeout_ms
+        )
         data = b""
         if ptype == 2:  # DATA phase
             data = payload
-            ptype, pcode, ptx, payload = self._bulk_read_packet(timeout_ms=in_timeout_ms)
+            ptype, pcode, ptx, payload = self._read_mtp_packet_for_txid(
+                txid, timeout_ms=in_timeout_ms
+            )
         if ptype != 3:
             raise RuntimeError(f"Unexpected MTP packet type {ptype}, code 0x{pcode:04x}")
         return pcode, data
@@ -1183,6 +1228,7 @@ class PhoneBridge:
                     "Ensure WinUSB is bound via Zadig."
                 )
             self.claimed = True
+        self._drain_mtp_stale_packets()
         code, _ = self.mtp_cmd(0x1002, (1,))
         if code not in (0x2001, 0x201E):
             raise RuntimeError(f"MTP OpenSession failed: 0x{code:04x}")
@@ -1257,6 +1303,7 @@ class PhoneBridge:
                         r,
                     )
                 self.claimed = True
+            self._drain_mtp_stale_packets()
             try:
                 code, _ = self.mtp_cmd(
                     0x1002, (1,), timeout_ms=MTP_PROBE_TIMEOUT_MS

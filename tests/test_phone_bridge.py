@@ -38,8 +38,10 @@ def make_bridge(ctrl):
 
 
 class FakeUsbLib:
-    def __init__(self, claim_result=0):
+    def __init__(self, claim_result=0, bulk_results=None):
         self.claim_result = claim_result
+        self.bulk_results = list(bulk_results or [])
+        self.bulk_calls = []
         self.claims = []
         self.releases = []
         self.closed = []
@@ -52,6 +54,15 @@ class FakeUsbLib:
     def libusb_release_interface(self, h, iface):
         self.releases.append((h, iface))
         return 0
+
+    def libusb_bulk_transfer(self, h, ep, buf, length, transferred, timeout_ms):
+        r = (
+            self.bulk_results.pop(0)
+            if self.bulk_results
+            else pb.LIBUSB_ERROR_TIMEOUT
+        )
+        self.bulk_calls.append((h, ep, timeout_ms, r))
+        return r
 
     def libusb_close(self, h):
         self.closed.append(h)
@@ -1334,6 +1345,84 @@ class MtpProbeTests(unittest.TestCase):
         bridge.mtp_cmd.assert_not_called()
         self.assertFalse(bridge.claimed)
 
+    def test_probe_drains_stale_packets_before_open_session(self):
+        bridge = make_mtp_bridge()
+        events = []
+        storage_data = struct.pack("<II", 1, 0x10001)
+
+        def drain():
+            events.append("drain")
+
+        def fake_cmd(code, params=(), timeout_ms=None):
+            events.append(("cmd", code))
+            if code == 0x1004:
+                return 0x2001, storage_data
+            return 0x2001, b""
+
+        bridge._drain_mtp_stale_packets = drain
+        bridge.mtp_cmd = fake_cmd
+
+        self.assertEqual(bridge.probe_mtp_storage(), [0x10001])
+        self.assertEqual(
+            events,
+            ["drain", ("cmd", 0x1002), ("cmd", 0x1004), ("cmd", 0x1003)],
+        )
+
+    def test_drain_stale_packets_reads_until_timeout_and_reports_errors(self):
+        lib = FakeUsbLib(bulk_results=[0, 0, pb.LIBUSB_ERROR_TIMEOUT])
+        bridge = make_mtp_bridge(lib=lib)
+
+        self.assertEqual(bridge._drain_mtp_stale_packets(timeout_ms=15), 2)
+        self.assertEqual(
+            lib.bulk_calls,
+            [
+                (0x1234, 0x81, 15, 0),
+                (0x1234, 0x81, 15, 0),
+                (0x1234, 0x81, 15, pb.LIBUSB_ERROR_TIMEOUT),
+            ],
+        )
+
+        lib = FakeUsbLib(bulk_results=[-4])
+        bridge = make_mtp_bridge(lib=lib)
+        with self.assertRaises(pb.MtpTransportError) as ctx:
+            bridge._drain_mtp_stale_packets()
+        self.assertEqual(ctx.exception.code, -4)
+
+    def test_mtp_cmd_skips_stale_transaction_packets(self):
+        bridge = make_mtp_bridge()
+        bridge.txid = 5
+        bridge._bulk_out = mock.Mock()
+        storage_data = struct.pack("<II", 1, 0x10001)
+        bridge._bulk_read_packet = mock.Mock(
+            side_effect=[
+                (3, 0x2001, 4, b""),  # stale response from a timed-out call
+                (2, 0x1004, 5, storage_data),
+                (3, 0x2001, 5, b""),
+            ]
+        )
+
+        rc, data = bridge.mtp_cmd(0x1004)
+
+        self.assertEqual(rc, 0x2001)
+        self.assertEqual(data, storage_data)
+        self.assertEqual(bridge.txid, 6)
+        bridge._bulk_out.assert_called_once()
+        self.assertEqual(bridge._bulk_read_packet.call_count, 3)
+
+    def test_mtp_cmd_rejects_unmatched_transaction_stream(self):
+        bridge = make_mtp_bridge()
+        bridge.txid = 7
+        bridge._bulk_out = mock.Mock()
+        bridge._bulk_read_packet = mock.Mock(
+            return_value=(3, 0x2001, 6, b"")
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "transaction id"):
+            bridge.mtp_cmd(0x1004)
+        self.assertEqual(
+            bridge._bulk_read_packet.call_count, pb.MTP_STALE_PACKET_LIMIT + 1
+        )
+
 
 class MtpReconnectTests(unittest.TestCase):
     def test_find_android_mtp_candidates_filters_vids_duplicates_and_non_mtp(self):
@@ -1734,10 +1823,12 @@ class MtpScreenshotFolderTests(unittest.TestCase):
 
     def test_open_mtp_screenshots_combines_singular_and_plural_folders(self):
         bridge, _ = self._make_folder_bridge()
+        bridge._drain_mtp_stale_packets = mock.Mock()
 
         handles = bridge._open_mtp_screenshots()
 
         self.assertEqual(handles, [30, 31, 34, 33])
+        bridge._drain_mtp_stale_packets.assert_called_once_with()
         for folder_handle in (20, 21, 23, 24):
             bridge.mtp_cmd.assert_any_call(0x1007, (0x10001, 0x0000, folder_handle))
         # The empty/legacy folder must not stop the scan before the active one.
