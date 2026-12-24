@@ -46,7 +46,7 @@ Normally, recovering a dead-screen Android phone without USB Debugging is a catc
 Before trying this, keep a few real-world Android security limits in mind:
 
 - **Before First Unlock (BFU) after a reboot varies by brand:** Some manufacturers (notably **Samsung One UI** and newer **Google Pixels**) block USB accessories/data after a reboot until the phone is unlocked once. On those devices, this method only works if the phone is **still powered on / already unlocked once (AFU)**. Many other devices (e.g. Nothing/CMF, Poco, Xiaomi, MediaTek phones) still allow USB HID keyboards.
-- **PIN / Password vs. Pattern lock:** `phone_bridge.py unlock` wakes the screen, uses an **absolute touchscreen swipe-up** to reveal the lock prompt, then types your **PIN or text password** with a virtual USB keyboard (all printable US-ASCII characters, including uppercase and symbols like `@ _ ! ~ { }`). For 3×3 **pattern locks**, use the interactive AOA HID mouse mode (`python phone_bridge.py aim` — inspired by `u/InsaneNutter`, live-tested on a real phone!) or a working **fingerprint sensor** (if AFU).
+- **PIN / Password vs. Pattern lock:** `phone_bridge.py unlock` wakes the screen, uses an **absolute touchscreen swipe-up** to reveal the lock prompt, then types your **PIN or text password** with a virtual USB keyboard (all printable US-ASCII characters, including uppercase and symbols like `@ _ ! ~ { }`). For 3×3 **pattern locks**, `phone_bridge.py pattern` wakes, swipes up, and draws a calibrated pattern as a single absolute-touch drag (the default grid is uncalibrated — pass a verified `--grid`/`--grid-profile`; see Step 2). The interactive AOA HID mouse mode (`python phone_bridge.py aim` — inspired by `u/InsaneNutter`, live-tested on a real phone!) remains available as a fallback, as does a working **fingerprint sensor** (if AFU).
 - **No screenshots while locked (`FLAG_SECURE` + locked MTP):** Android blocks both `PrintScreen` (`FLAG_SECURE`) and MTP storage while the phone is locked (including on the PIN/password/pattern screen). That means no script or AI can see the lock screen or pattern grid *before* unlocking — live screenshots start working once the phone is unlocked and exposing MTP.
 - **MTP storage required for live screenshots:** The `PrintScreen` + raw MTP screenshot pull (`latest.png`) requires the phone to be in **File transfer (MTP)** mode once unlocked. If your phone defaults to **Charging only** (MTP times out with `-7`), you can still send AOA HID keyboard/mouse input, but you won't get live screenshots until USB mode is switched to File transfer.
 - **Other secure screens (`FLAG_SECURE`):** Banking apps, password prompts, and hidden-app unlock dialogs also block `PrintScreen` — this is standard Android security.
@@ -106,7 +106,27 @@ python phone_bridge.py unlock YOUR_PASSWORD_OR_PIN
 > - Add `--legacy` to use the old keyboard-only `Space` → `Space` → `Backspace × 12` → type → `Enter` sequence (on the test phone this works when the lock screen is already awake; prefer the default touchscreen flow from a screen-off phone).
 > - The lock screen is still `FLAG_SECURE` and cannot be screenshotted before unlock — this command types your existing credential; it does not bypass the lock screen.
 
-**For Pattern Lock (3×3 grid) — Interactive AOA Mouse Mode** *(inspired by `u/InsaneNutter`)*:
+**For Pattern Lock (3×3 grid) — Calibrated Absolute Touchscreen:**
+```bash
+python phone_bridge.py pattern 1235789 --grid-profile pattern_grid.json
+# or pass bounds directly (example verified on CMF Phone 1 portrait):
+python phone_bridge.py pattern 1235789 --grid 0.10,0.456,0.90,0.83
+```
+> **How it works:** Registers virtual System Wake + absolute touchscreen HIDs in one session → sends System Wake → swipes up → waits for the lock-screen bouncer → draws the pattern as one continuous finger-down/move/finger-up gesture between the 3×3 dot centers → unregisters. Pattern input is digits `1–9` in row-major order (`1 2 3 / 4 5 6 / 7 8 9`) using 4–9 unique dots. It sends **one attempt per command** — there is no automatic retry. Start from a locked, screen-off phone; the initial swipe-up is designed to reveal the pattern bouncer and could touch grid dots if the pattern screen is already visible. If the pattern grid animates in slowly and the drawn line starts partway through, increase the bouncer wait with `--bouncer-delay-ms` (default: 900 ms for `unlock`, 1500 ms for `pattern`).
+>
+> - **Calibrate first:** The default portrait bounds `0,0.41,1,0.86` are an **uncalibrated AOSP-style approximation**, and the command prints a warning when it uses them. Grid bounds are normalized `x0,y0,x1,y1` coordinates of the top-left and bottom-right corners of the 3×3 dot **square** (each dot is at the center of its 1/3 cell). On a phone with a working display:
+>   1. Temporarily set a known test pattern (e.g., `1235789`).
+>   2. Observe/measure the 3×3 dot grid on the lock screen (a photo helps): estimate the square's left, top, right, and bottom bounds as fractions of the screen, e.g. x centers = `x0 + (col + 0.5) / 3 × (x1 - x0)` and y centers = `y0 + (row + 0.5) / 3 × (y1 - y0)`. For example, on the CMF Phone 1 portrait test screen the dots measured near x `0.233 / 0.500 / 0.767` and y `0.518 / 0.643 / 0.767`, giving verified bounds `0.10,0.456,0.90,0.83`.
+>   3. Verify the bounds **without drawing a pattern**: show the pattern grid, then send one single-dot hold at a time, e.g. `python phone_bridge.py swipe 0.5 0.643 0.5 0.643 1200` for the center dot. Each hold should highlight only that dot. A sub-4-dot touch is not a pattern attempt, but still lift and check one dot at a time before trying the full pattern.
+>   4. Save the verified bounds as a JSON profile and pass it explicitly:
+>      ```json
+>      {"grid": [x0, y0, x1, y1]}
+>      ```
+>      Example verified profile: `{"grid": [0.10, 0.456, 0.90, 0.83]}`.
+>   5. Use `--grid-profile FILE` (or `--grid x0,y0,x1,y1`) for that phone. Only rely on bounds you verified on a visible screen, and do not auto-retry full patterns because Android limits pattern attempts.
+> - The lock screen is still `FLAG_SECURE` and cannot be screenshotted before unlock.
+
+**For Pattern Lock (3×3 grid) — Interactive AOA Mouse Mode fallback** *(inspired by `u/InsaneNutter`)*:
 ```bash
 python phone_bridge.py aim
 ```
@@ -187,7 +207,8 @@ adb pull -a /storage/emulated/0/Pictures/Screenshots ./backup/Screenshots
 | `python phone_bridge.py tap <x> <y>` | Tap a normalized screen coordinate (`0..1`) with the absolute touchscreen |
 | `python phone_bridge.py swipe <x0> <y0> <x1> <y1> [ms]` | Drag between normalized screen coordinates with the absolute touchscreen (default 280 ms) |
 | `python phone_bridge.py unlock <pw>` | Default unlock: System Wake → touchscreen swipe-up → type PIN/password → Enter (`--no-enter`, `--legacy`) |
-| `python phone_bridge.py aim [step]` | Interactive AOA HID mouse mode (`wasd`/`qezc`/`space`) for pattern locks |
+| `python phone_bridge.py pattern <digits> [--grid x0,y0,x1,y1] [--grid-profile FILE] [--bouncer-delay-ms MS]` | Draw one calibrated 3×3 pattern: System Wake → touchscreen swipe-up → continuous drag (warns if using uncalibrated default grid; no auto-retry) |
+| `python phone_bridge.py aim [step]` | Interactive AOA HID mouse mode (`wasd`/`qezc`/`space`) for pattern locks (fallback) |
 | `python phone_bridge.py snap` | Press `PrintScreen` over AOA HID and pull the new screenshot to `latest.png` |
 | `python phone_bridge.py do <tokens...>` | Send keys/text, press `PrintScreen`, and pull `latest.png` |
 | `python phone_bridge.py keys <tokens...>` | Send raw AOA HID keys only (no MTP screenshot pull) |
@@ -209,6 +230,7 @@ adb pull -a /storage/emulated/0/Pictures/Screenshots ./backup/Screenshots
 - **`Could not open USB device` during RSA approval:** `adb.exe` holds an exclusive handle on the ADB interface while running. That's why `approve-rsa` runs `adb kill-server` right before sending the AOA HID keys (the RSA dialog remains on screen after `adb kill-server`).
 - **Focus resets between `phone_bridge.py` runs:** Unregistering the virtual HID keyboard causes Android to clear focus. Always combine your navigation + `enter` in the **same** `do` command (e.g., `do tab*2 down*25 enter`).
 - **Settings Search doesn't find "Build number":** Some OEMs (like Nothing OS) don't index `Build number` in Settings Search. Navigate via **Settings → About phone → Software info / OS banner → Build number** instead.
+- **Pattern command misses dots or phone is locked out:** The default pattern grid is only an uncalibrated portrait approximation. Calibrate `--grid` / `--grid-profile` on a phone with a working display and use one attempt per command; repeated wrong patterns count toward Android's pattern lockout.
 - **Black screen in `scrcpy` on Hidden Apps / Banking Apps:** That is Android's `FLAG_SECURE` working as intended. You can still type your password blindly into the black `scrcpy` window and press `Enter` to unlock it.
 
 ---

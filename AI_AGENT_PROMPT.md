@@ -14,6 +14,7 @@ Please use `phone_bridge.py` in this folder to:
    - This wakes the screen, performs an absolute touchscreen swipe-up, waits for the lock-screen prompt, types your PIN/password (supports printable US-ASCII, including uppercase and symbols such as `@ _ ! ~ { }`), and presses Enter.
    - Use `--no-enter` if your phone auto-confirms the PIN, or `--legacy` to use the old keyboard-only Space/Space/Backspace unlock sequence (use legacy with the lock screen already awake; prefer the default touchscreen flow from a screen-off phone).
    - The lock screen remains `FLAG_SECURE` and cannot be screenshotted before unlock; that is expected.
+   - For a 3×3 pattern lock, use `python phone_bridge.py pattern <digits> --grid-profile <verified-profile.json>` (or `--grid x0,y0,x1,y1`) instead. The default grid is uncalibrated and warns; do not guess or auto-retry because Android limits pattern attempts. Calibrate the grid on a visible screen first (verified CMF Phone 1 portrait example: `0.10,0.456,0.90,0.83`; verify single-dot holds before one full attempt, and start from screen-off). If the bouncer/grid animation is slow and the line starts partway through, increase the wait with `--bouncer-delay-ms` (e.g., `2000`). The interactive `python phone_bridge.py aim` mouse mode remains a fallback.
 3. Open Android Settings and capture a live screenshot using:
    `python phone_bridge.py do meta+i sleep:1.2`
 4. Read `latest.png` after EVERY step so you can see the exact screen state and focus highlight before sending the next keys.

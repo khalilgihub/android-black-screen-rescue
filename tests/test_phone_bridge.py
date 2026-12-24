@@ -1,7 +1,9 @@
 """Unit tests for AOA HID session cleanup, System Wake, touch primitives, and unlock."""
+# (pattern drawing and CLI coverage are included below)
 
 import io
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -578,6 +580,392 @@ class TouchSwipeTests(unittest.TestCase):
         self.assertEqual(ctrl.calls, [])
 
 
+class PatternGeometryTests(unittest.TestCase):
+    def test_parse_pattern_accepts_4_to_9_unique_digits_in_order(self):
+        self.assertEqual(pb.parse_pattern("1235789"), (1, 2, 3, 5, 7, 8, 9))
+        self.assertEqual(pb.parse_pattern("9876"), (9, 8, 7, 6))
+        self.assertEqual(pb.parse_pattern("123456789"), tuple(range(1, 10)))
+
+    def test_parse_pattern_rejects_invalid_patterns(self):
+        for pattern in ("", "123", "1234567891", "0123", "12a4", "12341", "12345 6", None, 1234):
+            with self.subTest(pattern=pattern):
+                with self.assertRaises(ValueError):
+                    pb.parse_pattern(pattern)
+        with self.assertRaisesRegex(ValueError, "length"):
+            pb.parse_pattern("123")
+        with self.assertRaisesRegex(ValueError, "more than once"):
+            pb.parse_pattern("12341")
+        with self.assertRaisesRegex(ValueError, "digits 1-9"):
+            pb.parse_pattern("1230")
+
+    def test_parse_grid_bounds_accepts_strings_lists_and_tuples(self):
+        expected = (0.1, 0.2, 0.7, 0.8)
+        self.assertEqual(pb.parse_grid_bounds("0.1,0.2,0.7,0.8"), expected)
+        self.assertEqual(pb.parse_grid_bounds([0.1, 0.2, 0.7, 0.8]), expected)
+        self.assertEqual(pb.parse_grid_bounds((0.1, 0.2, 0.7, 0.8)), expected)
+        self.assertEqual(
+            pb.parse_grid_bounds("0,0.41,1,0.86"),
+            (0.0, 0.41, 1.0, 0.86),
+        )
+
+    def test_parse_grid_bounds_rejects_invalid_or_non_finite_bounds(self):
+        for value in (
+            "0.1,0.2,0.7",
+            "0.1,0.2,0.7,0.8,0.9",
+            "",
+            "a,0.2,0.7,0.8",
+            "nan,0.2,0.7,0.8",
+            "inf,0.2,0.7,0.8",
+            "0.7,0.2,0.1,0.8",
+            "0.1,0.8,0.7,0.2",
+            "-0.1,0.2,0.7,0.8",
+            "0.1,0.2,1.1,0.8",
+            "0.1,0.2,0.1,0.8",
+            "0.1,0.2,0.7,0.2",
+            None,
+            123,
+        ):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    pb.parse_grid_bounds(value)
+
+    def test_load_grid_profile_accepts_list_string_and_bom(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            list_path = root / "list.json"
+            list_path.write_text(
+                '{"grid": [0.1, 0.2, 0.7, 0.8], "note": "test"}',
+                encoding="utf-8",
+            )
+            self.assertEqual(pb.load_grid_profile(list_path), (0.1, 0.2, 0.7, 0.8))
+
+            str_path = root / "str.json"
+            str_path.write_text('{"grid": "0.1,0.2,0.7,0.8"}', encoding="utf-8")
+            self.assertEqual(pb.load_grid_profile(str_path), (0.1, 0.2, 0.7, 0.8))
+
+            bom_path = root / "bom.json"
+            bom_path.write_bytes(b'\xef\xbb\xbf{"grid": [0.1, 0.2, 0.7, 0.8]}')
+            self.assertEqual(pb.load_grid_profile(bom_path), (0.1, 0.2, 0.7, 0.8))
+
+    def test_load_grid_profile_rejects_bad_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            malformed = root / "malformed.json"
+            malformed.write_text("{not json", encoding="utf-8")
+            wrong_shape = root / "wrong.json"
+            wrong_shape.write_text('{"bounds": [0, 0.41, 1, 0.86]}', encoding="utf-8")
+            bad_grid = root / "badgrid.json"
+            bad_grid.write_text('{"grid": [0.7, 0.2, 0.1, 0.8]}', encoding="utf-8")
+            for path in (malformed, wrong_shape, bad_grid):
+                with self.subTest(path=path.name):
+                    with self.assertRaises(ValueError):
+                        pb.load_grid_profile(path)
+            with self.assertRaisesRegex(ValueError, "Could not read"):
+                pb.load_grid_profile(root / "missing.json")
+
+    def test_grid_centers_default_is_row_major_portrait_approximation(self):
+        centers = pb.grid_centers()
+        expected = {
+            1: (1 / 6, 0.485),
+            2: (0.5, 0.485),
+            3: (5 / 6, 0.485),
+            4: (1 / 6, 0.635),
+            5: (0.5, 0.635),
+            6: (5 / 6, 0.635),
+            7: (1 / 6, 0.785),
+            8: (0.5, 0.785),
+            9: (5 / 6, 0.785),
+        }
+        for digit, (expected_x, expected_y) in expected.items():
+            with self.subTest(digit=digit):
+                x, y = centers[digit]
+                self.assertAlmostEqual(x, expected_x)
+                self.assertAlmostEqual(y, expected_y)
+
+    def test_grid_centers_and_pattern_centers_use_custom_bounds_and_order(self):
+        grid_bounds = (0.1, 0.2, 0.7, 0.8)
+        expected = {
+            1: (0.2, 0.3),
+            2: (0.4, 0.3),
+            3: (0.6, 0.3),
+            4: (0.2, 0.5),
+            5: (0.4, 0.5),
+            6: (0.6, 0.5),
+            7: (0.2, 0.7),
+            8: (0.4, 0.7),
+            9: (0.6, 0.7),
+        }
+        centers = pb.grid_centers(grid_bounds)
+        for digit, expected_center in expected.items():
+            x, y = centers[digit]
+            self.assertAlmostEqual(x, expected_center[0])
+            self.assertAlmostEqual(y, expected_center[1])
+        ordered = pb.pattern_centers("1379", grid_bounds)
+        self.assertEqual(len(ordered), 4)
+        for actual, digit in zip(ordered, (1, 3, 7, 9)):
+            expected_x, expected_y = expected[digit]
+            self.assertAlmostEqual(actual[0], expected_x)
+            self.assertAlmostEqual(actual[1], expected_y)
+
+    def test_prepare_pattern_drag_builds_continuous_one_finger_drag(self):
+        grid_bounds = (0.0, 0.0, 1.0, 1.0)
+        centers = pb.grid_centers(grid_bounds)
+        pattern = "1235"
+        start, down, segments, last, up = pb.prepare_pattern_drag(
+            pattern,
+            grid_bounds,
+            steps=2,
+            segment_duration_ms=60,
+        )
+
+        self.assertEqual(start, centers[1])
+        self.assertEqual(last, centers[5])
+        self.assertEqual(down, pb.build_touch_report(True, *centers[1]))
+        self.assertEqual(up, pb.build_touch_report(False, *centers[5]))
+
+        digits = (1, 2, 3, 5)
+        self.assertEqual(len(segments), len(digits) - 1)
+        all_moves = []
+        for segment, (src, dst) in zip(segments, zip(digits, digits[1:])):
+            self.assertEqual(len(segment), 2)
+            sx, sy = centers[src]
+            ex, ey = centers[dst]
+            mx, my = (sx + ex) / 2.0, (sy + ey) / 2.0
+            midpoint = segment[0]
+            endpoint = segment[1]
+            self.assertAlmostEqual(midpoint[1], 0.03)
+            self.assertAlmostEqual(midpoint[2], mx)
+            self.assertAlmostEqual(midpoint[3], my)
+            self.assertEqual(midpoint[0], pb.build_touch_report(True, mx, my))
+            self.assertAlmostEqual(endpoint[1], 0.03)
+            self.assertAlmostEqual(endpoint[2], ex)
+            self.assertAlmostEqual(endpoint[3], ey)
+            self.assertEqual(endpoint[0], pb.build_touch_report(True, ex, ey))
+            all_moves.extend([midpoint[0], endpoint[0]])
+        self.assertTrue(
+            all(report[0] == pb.TOUCH_FLAGS_DOWN for report in all_moves)
+        )
+
+    def test_prepare_pattern_drag_validates_pattern_and_grid(self):
+        with self.assertRaises(ValueError):
+            pb.prepare_pattern_drag("123")
+        with self.assertRaises(ValueError):
+            pb.prepare_pattern_drag("1234", (0.5, 0.5, 0.5, 0.9))
+
+
+class PatternDrawTests(unittest.TestCase):
+    def _registration_calls(self):
+        calls = []
+        for hid_id, desc in (
+            (pb.HID_ID_TOUCHSCREEN, pb.TOUCHSCREEN_REPORT_DESC),
+            (pb.HID_ID_SYSTEM_CONTROL, pb.SYSTEM_REPORT_DESC),
+        ):
+            calls.extend([
+                (pb.ACCESSORY_UNREGISTER_HID, hid_id, 0, b""),
+                (pb.ACCESSORY_REGISTER_HID, hid_id, len(desc), b""),
+                (pb.ACCESSORY_SET_HID_REPORT_DESC, hid_id, 0, desc),
+            ])
+        return calls
+
+    def test_draw_pattern_wakes_swipes_draws_one_gesture_and_cleans_up(self):
+        ctrl = RecordingCtrl()
+        bridge = make_bridge(ctrl)
+        pattern = "1235789"
+        grid_bounds = (0.1, 0.2, 0.7, 0.8)
+
+        with mock.patch.object(pb.time, "sleep") as sleep:
+            bridge.draw_pattern(pattern, grid_bounds)
+
+        expected_calls = self._registration_calls()
+        expected_calls.extend([
+            (pb.ACCESSORY_SEND_HID_EVENT, pb.HID_ID_SYSTEM_CONTROL, 0, b"\x01"),
+            (pb.ACCESSORY_SEND_HID_EVENT, pb.HID_ID_SYSTEM_CONTROL, 0, b"\x00"),
+        ])
+        swipe_points = pb.interpolate_line(
+            *pb.UNLOCK_SWIPE_BOUNDS,
+            steps=pb.TOUCH_SWIPE_STEPS,
+            duration_ms=pb.TOUCH_SWIPE_DURATION_MS,
+        )
+        expected_calls.append((
+            pb.ACCESSORY_SEND_HID_EVENT,
+            pb.HID_ID_TOUCHSCREEN,
+            0,
+            pb.build_touch_report(True, *swipe_points[0][:2]),
+        ))
+        for x, y, _ in swipe_points[1:]:
+            expected_calls.append((
+                pb.ACCESSORY_SEND_HID_EVENT,
+                pb.HID_ID_TOUCHSCREEN,
+                0,
+                pb.build_touch_report(True, x, y),
+            ))
+        expected_calls.append((
+            pb.ACCESSORY_SEND_HID_EVENT,
+            pb.HID_ID_TOUCHSCREEN,
+            0,
+            pb.build_touch_report(False, *swipe_points[-1][:2]),
+        ))
+
+        _, down, segments, _, up = pb.prepare_pattern_drag(pattern, grid_bounds)
+        expected_calls.append((pb.ACCESSORY_SEND_HID_EVENT, pb.HID_ID_TOUCHSCREEN, 0, down))
+        for segment in segments:
+            for move_report, _, _, _ in segment:
+                expected_calls.append((
+                    pb.ACCESSORY_SEND_HID_EVENT,
+                    pb.HID_ID_TOUCHSCREEN,
+                    0,
+                    move_report,
+                ))
+        expected_calls.append((pb.ACCESSORY_SEND_HID_EVENT, pb.HID_ID_TOUCHSCREEN, 0, up))
+        expected_calls.extend([
+            (pb.ACCESSORY_SEND_HID_EVENT, pb.HID_ID_TOUCHSCREEN, 0, bytes(7)),
+            (pb.ACCESSORY_UNREGISTER_HID, pb.HID_ID_TOUCHSCREEN, 0, b""),
+            (pb.ACCESSORY_SEND_HID_EVENT, pb.HID_ID_SYSTEM_CONTROL, 0, bytes(1)),
+            (pb.ACCESSORY_UNREGISTER_HID, pb.HID_ID_SYSTEM_CONTROL, 0, b""),
+        ])
+        self.assertEqual(ctrl.calls, expected_calls)
+        self.assertFalse(any(
+            call[1] == pb.HID_ID_KEYBOARD and call[0] in (
+                pb.ACCESSORY_REGISTER_HID,
+                pb.ACCESSORY_SEND_HID_EVENT,
+            )
+            for call in ctrl.calls
+        ))
+
+        sleeps = sleep.call_args_list
+        self.assertEqual(sleeps[0], mock.call(pb.HID_STARTUP_DELAY))
+        self.assertEqual(sleeps[1], mock.call(pb.WAKE_PRESS_DELAY))
+        self.assertEqual(sleeps[2], mock.call(pb.UNLOCK_WAKE_DELAY))
+        self.assertEqual(sleeps[3], mock.call(pb.TOUCH_SETTLE_DELAY))
+        swipe_delay = pb.TOUCH_SWIPE_DURATION_MS / 1000.0 / pb.TOUCH_SWIPE_STEPS
+        for sleep_call in sleeps[4:4 + pb.TOUCH_SWIPE_STEPS]:
+            self.assertAlmostEqual(sleep_call.args[0], swipe_delay)
+        cursor = 4 + pb.TOUCH_SWIPE_STEPS
+        self.assertEqual(sleeps[cursor], mock.call(pb.PATTERN_BOUNCER_DELAY))
+        self.assertEqual(sleeps[cursor + 1], mock.call(pb.PATTERN_DOWN_DELAY))
+        cursor += 2
+        segment_delay = (
+            pb.PATTERN_SEGMENT_DURATION_MS / 1000.0 / pb.PATTERN_SEGMENT_STEPS
+        )
+        for _ in segments:
+            for _ in range(pb.PATTERN_SEGMENT_STEPS):
+                self.assertAlmostEqual(sleeps[cursor].args[0], segment_delay)
+                cursor += 1
+            self.assertEqual(sleeps[cursor], mock.call(pb.PATTERN_DOT_HOLD_DELAY))
+            cursor += 1
+        self.assertEqual(sleeps[cursor], mock.call(pb.PATTERN_POST_UP_DELAY))
+        self.assertEqual(cursor + 1, len(sleeps))
+
+    def test_draw_pattern_lifts_finger_and_cleans_up_after_mid_pattern_failure(self):
+        grid_bounds = (0.0, 0.0, 1.0, 1.0)
+        _, _, segments, _, _ = pb.prepare_pattern_drag("1235", grid_bounds)
+        failed_move = segments[1][1][0]
+        prev_x, prev_y = segments[1][0][2], segments[1][0][3]
+        ctrl = RecordingCtrl(
+            fail_when=lambda call: (
+                call[0] == pb.ACCESSORY_SEND_HID_EVENT
+                and call[1] == pb.HID_ID_TOUCHSCREEN
+                and call[3] == failed_move
+            )
+        )
+        bridge = make_bridge(ctrl)
+
+        with mock.patch.object(pb.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "simulated"):
+                bridge.draw_pattern("1235", grid_bounds)
+
+        sends = [
+            call[3] for call in ctrl.calls if call[0] == pb.ACCESSORY_SEND_HID_EVENT
+        ]
+        failed_index = sends.index(failed_move)
+        self.assertEqual(
+            sends[failed_index + 1],
+            pb.build_touch_report(False, prev_x, prev_y),
+        )
+        self.assertEqual(
+            ctrl.calls[-4:],
+            [
+                (pb.ACCESSORY_SEND_HID_EVENT, pb.HID_ID_TOUCHSCREEN, 0, bytes(7)),
+                (pb.ACCESSORY_UNREGISTER_HID, pb.HID_ID_TOUCHSCREEN, 0, b""),
+                (pb.ACCESSORY_SEND_HID_EVENT, pb.HID_ID_SYSTEM_CONTROL, 0, bytes(1)),
+                (pb.ACCESSORY_UNREGISTER_HID, pb.HID_ID_SYSTEM_CONTROL, 0, b""),
+            ],
+        )
+
+    def test_draw_pattern_lifts_finger_if_down_send_fails(self):
+        grid_bounds = (0.0, 0.0, 1.0, 1.0)
+        start, down, _, _, _ = pb.prepare_pattern_drag("1235", grid_bounds)
+        ctrl = RecordingCtrl(
+            fail_when=lambda call: (
+                call[0] == pb.ACCESSORY_SEND_HID_EVENT
+                and call[1] == pb.HID_ID_TOUCHSCREEN
+                and call[3] == down
+            )
+        )
+        bridge = make_bridge(ctrl)
+
+        with mock.patch.object(pb.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "simulated"):
+                bridge.draw_pattern("1235", grid_bounds)
+
+        sends = [
+            call[3] for call in ctrl.calls if call[0] == pb.ACCESSORY_SEND_HID_EVENT
+        ]
+        self.assertEqual(
+            sends[-3:],
+            [
+                pb.build_touch_report(False, *start),
+                bytes(7),
+                bytes(1),
+            ],
+        )
+        self.assertEqual(
+            ctrl.calls[-4:],
+            [
+                (pb.ACCESSORY_SEND_HID_EVENT, pb.HID_ID_TOUCHSCREEN, 0, bytes(7)),
+                (pb.ACCESSORY_UNREGISTER_HID, pb.HID_ID_TOUCHSCREEN, 0, b""),
+                (pb.ACCESSORY_SEND_HID_EVENT, pb.HID_ID_SYSTEM_CONTROL, 0, bytes(1)),
+                (pb.ACCESSORY_UNREGISTER_HID, pb.HID_ID_SYSTEM_CONTROL, 0, b""),
+            ],
+        )
+
+    def test_draw_pattern_accepts_bouncer_delay_override(self):
+        ctrl = RecordingCtrl()
+        bridge = make_bridge(ctrl)
+
+        with mock.patch.object(pb.time, "sleep") as sleep:
+            bridge.draw_pattern(
+                "1235",
+                (0.0, 0.0, 1.0, 1.0),
+                bouncer_delay=1.8,
+            )
+
+        self.assertIn(mock.call(1.8), sleep.call_args_list)
+
+    def test_draw_pattern_validates_arguments_before_registering_hids(self):
+        for pattern, grid_bounds in (
+            ("123", (0.0, 0.41, 1.0, 0.86)),
+            ("1234", (0.7, 0.2, 0.1, 0.8)),
+        ):
+            with self.subTest(pattern=pattern, grid_bounds=grid_bounds):
+                ctrl = RecordingCtrl()
+                bridge = make_bridge(ctrl)
+                with self.assertRaises(ValueError):
+                    bridge.draw_pattern(pattern, grid_bounds)
+                self.assertEqual(ctrl.calls, [])
+        for delay in (-0.1, float("nan"), float("inf")):
+            with self.subTest(delay=delay):
+                ctrl = RecordingCtrl()
+                bridge = make_bridge(ctrl)
+                with self.assertRaises(ValueError):
+                    bridge.draw_pattern(
+                        "1235",
+                        (0.0, 0.0, 1.0, 1.0),
+                        bouncer_delay=delay,
+                    )
+                self.assertEqual(ctrl.calls, [])
+
+
 class UnlockTests(unittest.TestCase):
     def _registration_calls(self):
         calls = []
@@ -712,6 +1100,13 @@ class UnlockTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     bridge.unlock(credential)
                 self.assertEqual(ctrl.calls, [])
+        for delay in (-0.1, float("nan"), float("inf")):
+            with self.subTest(delay=delay):
+                ctrl = RecordingCtrl()
+                bridge = make_bridge(ctrl)
+                with self.assertRaises(ValueError):
+                    bridge.unlock("1234", bouncer_delay=delay)
+                self.assertEqual(ctrl.calls, [])
 
     def test_unlock_cleans_up_all_hids_if_typing_fails(self):
         failed_press = bytes([0, 0, pb.KEY_MAP["b"], 0, 0, 0, 0, 0])
@@ -777,22 +1172,28 @@ class UnlockTests(unittest.TestCase):
 
 class CliTests(unittest.TestCase):
     def _run_main(self, argv, bridge):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
         with mock.patch.object(pb, "find_libusb", return_value="fake-libusb") as find, \
              mock.patch.object(pb, "load_libusb", return_value="fake-lib") as load, \
              mock.patch.object(pb, "auto_detect_device", return_value=(0x1234, 0x5678)) as detect, \
              mock.patch.object(pb, "PhoneBridge", return_value=bridge) as bridge_cls, \
              mock.patch.object(pb.sys, "argv", argv):
-            with redirect_stdout(io.StringIO()):
+            with redirect_stdout(stdout), redirect_stderr(stderr):
                 pb.main()
+        self.last_stdout = stdout.getvalue()
+        self.last_stderr = stderr.getvalue()
         return find, load, detect, bridge_cls
 
     def _run_main_error(self, argv):
+        stderr = io.StringIO()
         with mock.patch.object(pb, "find_libusb") as find, \
              mock.patch.object(pb, "PhoneBridge") as bridge_cls, \
              mock.patch.object(pb.sys, "argv", argv), \
-             redirect_stderr(io.StringIO()):
+             redirect_stderr(stderr):
             with self.assertRaises(SystemExit) as ctx:
                 pb.main()
+        self.last_error = stderr.getvalue()
         self.assertEqual(ctx.exception.code, 2)
         find.assert_not_called()
         bridge_cls.assert_not_called()
@@ -869,6 +1270,20 @@ class CliTests(unittest.TestCase):
         bridge.send_keys.assert_not_called()
         bridge.close.assert_called_once_with()
 
+    def test_unlock_command_accepts_bouncer_delay_override(self):
+        bridge = mock.Mock()
+        self._run_main(
+            ["phone_bridge.py", "unlock", "1234", "--bouncer-delay-ms", "1200"],
+            bridge,
+        )
+
+        bridge.unlock.assert_called_once_with(
+            "1234",
+            enter=True,
+            bouncer_delay=1.2,
+        )
+        bridge.close.assert_called_once_with()
+
     def test_unlock_command_legacy_sequence(self):
         bridge = mock.Mock()
         self._run_main(["phone_bridge.py", "unlock", "1234", "--legacy"], bridge)
@@ -901,6 +1316,166 @@ class CliTests(unittest.TestCase):
         ):
             with self.subTest(argv=argv):
                 self._run_main_error(argv)
+
+    def test_pattern_command_uses_default_grid_and_warns_uncalibrated(self):
+        bridge = mock.Mock()
+        self._run_main(["phone_bridge.py", "pattern", "1235789"], bridge)
+
+        bridge.draw_pattern.assert_called_once_with(
+            "1235789", pb.DEFAULT_PATTERN_GRID_BOUNDS
+        )
+        bridge.send_keys.assert_not_called()
+        bridge.close.assert_called_once_with()
+        self.assertIn("WARNING", self.last_stderr)
+        self.assertIn("uncalibrated", self.last_stderr)
+        self.assertIn("0,0.41,1,0.86", self.last_stderr)
+        self.assertNotIn("1235789", self.last_stdout)
+
+    def test_pattern_command_accepts_explicit_grid_without_warning(self):
+        bridge = mock.Mock()
+        self._run_main(
+            [
+                "phone_bridge.py",
+                "pattern",
+                "1235789",
+                "--grid",
+                "0.1, 0.2, 0.7, 0.8",
+            ],
+            bridge,
+        )
+
+        bridge.draw_pattern.assert_called_once_with("1235789", (0.1, 0.2, 0.7, 0.8))
+        bridge.close.assert_called_once_with()
+        self.assertEqual(self.last_stderr, "")
+        self.assertNotIn("1235789", self.last_stdout)
+
+    def test_pattern_command_accepts_bouncer_delay_override(self):
+        bridge = mock.Mock()
+        self._run_main(
+            [
+                "phone_bridge.py",
+                "pattern",
+                "1235789",
+                "--grid",
+                "0,0.41,1,0.86",
+                "--bouncer-delay-ms",
+                "1800",
+            ],
+            bridge,
+        )
+
+        bridge.draw_pattern.assert_called_once_with(
+            "1235789",
+            (0.0, 0.41, 1.0, 0.86),
+            bouncer_delay=1.8,
+        )
+        bridge.close.assert_called_once_with()
+        self.assertEqual(self.last_stderr, "")
+
+    def test_pattern_command_accepts_grid_profile_without_warning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "profile.json"
+            profile.write_text(
+                '{"grid": [0.05, 0.42, 0.95, 0.84]}',
+                encoding="utf-8",
+            )
+            bridge = mock.Mock()
+            self._run_main(
+                [
+                    "phone_bridge.py",
+                    "pattern",
+                    "1235789",
+                    "--grid-profile",
+                    str(profile),
+                ],
+                bridge,
+            )
+
+        bridge.draw_pattern.assert_called_once_with(
+            "1235789", (0.05, 0.42, 0.95, 0.84)
+        )
+        bridge.close.assert_called_once_with()
+        self.assertEqual(self.last_stderr, "")
+
+    def test_pattern_command_rejects_invalid_arguments_before_device_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            malformed = root / "malformed.json"
+            malformed.write_text("{not json", encoding="utf-8")
+            wrong_shape = root / "wrong.json"
+            wrong_shape.write_text(
+                '{"bounds": [0, 0.41, 1, 0.86]}',
+                encoding="utf-8",
+            )
+            missing = root / "missing.json"
+            for argv in (
+                ["phone_bridge.py", "pattern"],
+                ["phone_bridge.py", "pattern", "1235789", "extra"],
+                ["phone_bridge.py", "pattern", "123"],
+                ["phone_bridge.py", "pattern", "1234567891"],
+                ["phone_bridge.py", "pattern", "12341"],
+                ["phone_bridge.py", "pattern", "1230"],
+                ["phone_bridge.py", "pattern", "1235789", "--grid", "0.1,0.2,0.7"],
+                [
+                    "phone_bridge.py",
+                    "pattern",
+                    "1235789",
+                    "--grid",
+                    "0.7,0.2,0.1,0.8",
+                ],
+                [
+                    "phone_bridge.py",
+                    "pattern",
+                    "1235789",
+                    "--grid",
+                    "nan,0.2,0.7,0.8",
+                ],
+                [
+                    "phone_bridge.py",
+                    "pattern",
+                    "1235789",
+                    "--grid",
+                    "0.1,0.2,0.7,0.8",
+                    "--grid-profile",
+                    str(malformed),
+                ],
+                [
+                    "phone_bridge.py",
+                    "pattern",
+                    "1235789",
+                    "--grid-profile",
+                    str(malformed),
+                ],
+                [
+                    "phone_bridge.py",
+                    "pattern",
+                    "1235789",
+                    "--grid-profile",
+                    str(wrong_shape),
+                ],
+                [
+                    "phone_bridge.py",
+                    "pattern",
+                    "1235789",
+                    "--grid-profile",
+                    str(missing),
+                ],
+                [
+                    "phone_bridge.py",
+                    "pattern",
+                    "1235789",
+                    "--bouncer-delay-ms",
+                    "nan",
+                ],
+                [
+                    "phone_bridge.py",
+                    "pattern",
+                    "1235789",
+                    "--bouncer-delay-ms=-1",
+                ],
+            ):
+                with self.subTest(argv=argv):
+                    self._run_main_error(argv)
 
 
 if __name__ == "__main__":

@@ -21,6 +21,8 @@ Usage:
   python phone_bridge.py unlock <password>
   python phone_bridge.py unlock <password> --no-enter
   python phone_bridge.py unlock <password> --legacy
+  python phone_bridge.py pattern 1235789 --grid-profile pattern_grid.json
+  python phone_bridge.py pattern 1235789 --grid 0.10,0.456,0.90,0.83
   python phone_bridge.py aim
   python phone_bridge.py snap
   python phone_bridge.py do meta+i sleep:1.0 tab enter
@@ -31,6 +33,7 @@ Usage:
 import argparse
 import ctypes
 import glob
+import json
 import math
 import os
 import platform
@@ -74,6 +77,17 @@ TOUCH_SWIPE_STEPS = 12
 
 # Default portrait unlock swipe-up (normalized screen coordinates)
 UNLOCK_SWIPE_BOUNDS = (0.50, 0.82, 0.50, 0.22)
+
+# Pattern unlock defaults (portrait normalized screen coordinates)
+DEFAULT_PATTERN_GRID_BOUNDS = (0.0, 0.41, 1.0, 0.86)
+PATTERN_MIN_DOTS = 4
+PATTERN_MAX_DOTS = 9
+PATTERN_DOWN_DELAY = 0.03
+PATTERN_SEGMENT_STEPS = 4
+PATTERN_SEGMENT_DURATION_MS = 60
+PATTERN_DOT_HOLD_DELAY = 0.025
+PATTERN_POST_UP_DELAY = 0.3
+PATTERN_BOUNCER_DELAY = 1.5  # extra settle time for pattern bouncer/grid transition
 
 # Standard USB Boot Keyboard HID Report Descriptor (8-byte report)
 KEYBOARD_REPORT_DESC = bytes([
@@ -263,6 +277,100 @@ def prepare_touch_swipe(
     down_report = build_touch_report(True, first_x, first_y)
     final_up_report = build_touch_report(False, last_x, last_y)
     return points, down_report, final_up_report
+
+
+def parse_pattern(pattern):
+    """Validate an Android 3x3 pattern and return its digits in order."""
+    if not isinstance(pattern, str) or not pattern:
+        raise ValueError("Pattern must be a non-empty string of digits 1-9")
+    if not all(ch in "123456789" for ch in pattern):
+        raise ValueError("Invalid pattern: use only digits 1-9")
+    if not (PATTERN_MIN_DOTS <= len(pattern) <= PATTERN_MAX_DOTS):
+        raise ValueError(
+            f"Invalid pattern length {len(pattern)}: "
+            f"Android patterns must use {PATTERN_MIN_DOTS}-{PATTERN_MAX_DOTS} dots"
+        )
+    if len(set(pattern)) != len(pattern):
+        raise ValueError("Invalid pattern: a dot cannot be used more than once")
+    return tuple(int(ch) for ch in pattern)
+
+
+def parse_grid_bounds(value):
+    """Validate normalized pattern grid bounds x0,y0,x1,y1."""
+    if isinstance(value, str):
+        parts = value.split(",")
+    elif isinstance(value, (tuple, list)):
+        parts = list(value)
+    else:
+        raise ValueError("Pattern grid must be x0,y0,x1,y1")
+    if len(parts) != 4:
+        raise ValueError("Pattern grid must contain exactly four values: x0,y0,x1,y1")
+    try:
+        x0, y0, x1, y1 = (float(v) for v in parts)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Pattern grid values must be numbers") from exc
+    if not all(math.isfinite(v) for v in (x0, y0, x1, y1)):
+        raise ValueError("Pattern grid values must be finite numbers")
+    if not (0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0):
+        raise ValueError(
+            "Pattern grid must satisfy 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1"
+        )
+    return (x0, y0, x1, y1)
+
+
+def load_grid_profile(path):
+    """Load normalized pattern grid bounds from a JSON profile with a 'grid' field."""
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            profile = json.load(f)
+    except OSError as exc:
+        raise ValueError(f"Could not read pattern profile {path!r}: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in pattern profile {path!r}: {exc}") from exc
+    if not isinstance(profile, dict) or "grid" not in profile:
+        raise ValueError(
+            f"Pattern profile {path!r} must be a JSON object with a 'grid' field"
+        )
+    return parse_grid_bounds(profile["grid"])
+
+
+def grid_centers(grid_bounds=DEFAULT_PATTERN_GRID_BOUNDS):
+    """Return {digit: (x, y)} dot centers for the 3x3 pattern grid."""
+    x0, y0, x1, y1 = parse_grid_bounds(grid_bounds)
+    centers = {}
+    for digit in range(1, 10):
+        row, col = divmod(digit - 1, 3)
+        x = x0 + (col + 0.5) / 3.0 * (x1 - x0)
+        y = y0 + (row + 0.5) / 3.0 * (y1 - y0)
+        centers[digit] = (x, y)
+    return centers
+
+
+def pattern_centers(pattern, grid_bounds=DEFAULT_PATTERN_GRID_BOUNDS):
+    """Return the ordered normalized (x, y) centers for a pattern string."""
+    digits = parse_pattern(pattern)
+    centers = grid_centers(grid_bounds)
+    return [centers[digit] for digit in digits]
+
+
+def prepare_pattern_drag(
+    pattern,
+    grid_bounds=DEFAULT_PATTERN_GRID_BOUNDS,
+    steps=PATTERN_SEGMENT_STEPS,
+    segment_duration_ms=PATTERN_SEGMENT_DURATION_MS,
+):
+    """Build touch reports and move timing for one continuous pattern drag."""
+    points = pattern_centers(pattern, grid_bounds)
+    down_report = build_touch_report(True, *points[0])
+    segments = []
+    for (sx, sy), (ex, ey) in zip(points, points[1:]):
+        line = interpolate_line(sx, sy, ex, ey, steps, segment_duration_ms)
+        segments.append([
+            (build_touch_report(True, x, y), delay_s, x, y)
+            for x, y, delay_s in line[1:]
+        ])
+    up_report = build_touch_report(False, *points[-1])
+    return (points[0], down_report, segments, points[-1], up_report)
 
 
 MOD_CTRL = 0x01
@@ -762,11 +870,65 @@ class PhoneBridge:
             hid.wait_ready()
             self._perform_touch_swipe(hid, swipe_plan)
 
-    def unlock(self, credential, enter=True):
+    def _draw_pattern_in_session(self, hid, drag_plan):
+        start_point, down_report, segments, last_point, up_report = drag_plan
+        current_x, current_y = start_point
+        touching = False
+        try:
+            touching = True
+            hid.send(HID_ID_TOUCHSCREEN, down_report)
+            time.sleep(PATTERN_DOWN_DELAY)
+            for segment in segments:
+                for move_report, delay_s, x, y in segment:
+                    time.sleep(delay_s)
+                    hid.send(HID_ID_TOUCHSCREEN, move_report)
+                    current_x, current_y = x, y
+                time.sleep(PATTERN_DOT_HOLD_DELAY)
+            hid.send(HID_ID_TOUCHSCREEN, up_report)
+            touching = False
+        finally:
+            if touching:
+                try:
+                    hid.send(
+                        HID_ID_TOUCHSCREEN,
+                        build_touch_report(False, current_x, current_y),
+                    )
+                except Exception:
+                    pass
+        time.sleep(PATTERN_POST_UP_DELAY)
+
+    def draw_pattern(
+        self,
+        pattern,
+        grid_bounds=DEFAULT_PATTERN_GRID_BOUNDS,
+        bouncer_delay=PATTERN_BOUNCER_DELAY,
+    ):
+        """Wake, swipe up, and draw one 3x3 pattern as a continuous touch drag."""
+        drag_plan = prepare_pattern_drag(pattern, grid_bounds)
+        if not math.isfinite(bouncer_delay) or bouncer_delay < 0:
+            raise ValueError("Pattern bouncer delay must be a finite non-negative number")
+        swipe_plan = prepare_touch_swipe(
+            *UNLOCK_SWIPE_BOUNDS,
+            duration_ms=TOUCH_SWIPE_DURATION_MS,
+            steps=TOUCH_SWIPE_STEPS,
+        )
+        with HidSession(self._ctrl) as hid:
+            hid.register(HID_ID_TOUCHSCREEN, TOUCHSCREEN_REPORT_DESC)
+            hid.register(HID_ID_SYSTEM_CONTROL, SYSTEM_REPORT_DESC)
+            hid.wait_ready()
+            self._send_wake_in_session(hid)
+            time.sleep(UNLOCK_WAKE_DELAY)
+            self._perform_touch_swipe(hid, swipe_plan)
+            time.sleep(bouncer_delay)
+            self._draw_pattern_in_session(hid, drag_plan)
+
+    def unlock(self, credential, enter=True, bouncer_delay=UNLOCK_BOUNCER_DELAY):
         """Wake, swipe up, type credential, and optionally press Enter in one session."""
         if not credential:
             raise ValueError("Credential must not be empty")
         validate_text(credential)
+        if not math.isfinite(bouncer_delay) or bouncer_delay < 0:
+            raise ValueError("Unlock bouncer delay must be a finite non-negative number")
         swipe_plan = prepare_touch_swipe(
             *UNLOCK_SWIPE_BOUNDS,
             duration_ms=TOUCH_SWIPE_DURATION_MS,
@@ -780,7 +942,7 @@ class PhoneBridge:
             self._send_wake_in_session(hid)
             time.sleep(UNLOCK_WAKE_DELAY)
             self._perform_touch_swipe(hid, swipe_plan)
-            time.sleep(UNLOCK_BOUNCER_DELAY)
+            time.sleep(bouncer_delay)
             self._type_text_in_session(hid, credential)
             time.sleep(UNLOCK_TYPE_SETTLE_DELAY)
             if enter:
@@ -1062,10 +1224,26 @@ def main():
         help="Do not press Enter after typing the unlock credential",
     )
     parser.add_argument(
+        "--grid",
+        help="Pattern grid bounds x0,y0,x1,y1 in normalized screen coordinates",
+    )
+    parser.add_argument(
+        "--grid-profile",
+        help='JSON profile file containing {"grid": [x0,y0,x1,y1]}',
+    )
+    parser.add_argument(
+        "--bouncer-delay-ms",
+        type=float,
+        help=(
+            "Override wait after swipe-up for the lock bouncer in milliseconds "
+            "(default: 900 unlock, 1500 pattern)"
+        ),
+    )
+    parser.add_argument(
         "command",
         choices=[
-            "list", "wake", "tap", "swipe", "unlock", "aim", "snap", "do",
-            "keys", "approve-rsa",
+            "list", "wake", "tap", "swipe", "unlock", "pattern", "aim", "snap",
+            "do", "keys", "approve-rsa",
         ],
         help="Action to perform",
     )
@@ -1111,6 +1289,48 @@ def main():
             validate_text(unlock_password)
         except ValueError as exc:
             parser.error(str(exc))
+
+    pattern_value = None
+    pattern_grid = None
+    using_default_pattern_grid = False
+    if ns.command == "pattern":
+        if len(ns.args) != 1:
+            parser.error(
+                "pattern requires exactly one pattern: pattern <digits 1-9> "
+                "[--grid x0,y0,x1,y1 | --grid-profile FILE]"
+            )
+        pattern_value = ns.args[0]
+        try:
+            parse_pattern(pattern_value)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if ns.grid is not None and ns.grid_profile is not None:
+            parser.error("use either --grid or --grid-profile, not both")
+        try:
+            if ns.grid is not None:
+                pattern_grid = parse_grid_bounds(ns.grid)
+            elif ns.grid_profile is not None:
+                pattern_grid = load_grid_profile(ns.grid_profile)
+            else:
+                pattern_grid = DEFAULT_PATTERN_GRID_BOUNDS
+                using_default_pattern_grid = True
+        except ValueError as exc:
+            parser.error(str(exc))
+
+    bouncer_delay_override = None
+    if ns.bouncer_delay_ms is not None:
+        if not math.isfinite(ns.bouncer_delay_ms) or ns.bouncer_delay_ms < 0:
+            parser.error("--bouncer-delay-ms must be a finite non-negative number")
+        bouncer_delay_override = ns.bouncer_delay_ms / 1000.0
+
+    if using_default_pattern_grid:
+        default_grid_text = ",".join(f"{v:g}" for v in DEFAULT_PATTERN_GRID_BOUNDS)
+        print(
+            "WARNING: pattern grid is uncalibrated; using default portrait bounds "
+            f"{default_grid_text}. Verify or calibrate on a visible screen, or pass "
+            "--grid x0,y0,x1,y1 or --grid-profile FILE.",
+            file=sys.stderr,
+        )
 
     lib_path = find_libusb(ns.libusb)
     lib = load_libusb(lib_path)
@@ -1171,8 +1391,18 @@ def main():
                 bridge.send_keys(tokens)
                 print("Legacy unlock sequence sent.")
             else:
-                bridge.unlock(unlock_password, enter=not ns.no_enter)
+                unlock_kwargs = {"enter": not ns.no_enter}
+                if bouncer_delay_override is not None:
+                    unlock_kwargs["bouncer_delay"] = bouncer_delay_override
+                bridge.unlock(unlock_password, **unlock_kwargs)
                 print("Touch unlock sequence sent.")
+        elif ns.command == "pattern":
+            pattern_kwargs = {}
+            if bouncer_delay_override is not None:
+                pattern_kwargs["bouncer_delay"] = bouncer_delay_override
+            bridge.draw_pattern(pattern_value, pattern_grid, **pattern_kwargs)
+            grid_text = ",".join(f"{v:g}" for v in pattern_grid)
+            print(f"Pattern sequence sent (grid: {grid_text}).")
         elif ns.command == "aim":
             step = int(ns.args[0]) if ns.args else 25
             bridge.run_aim_mode(step=step)
