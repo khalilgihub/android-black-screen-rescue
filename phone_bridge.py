@@ -15,6 +15,7 @@ How it works:
 
 Usage:
   python phone_bridge.py list
+  python phone_bridge.py wake
   python phone_bridge.py unlock <password>
   python phone_bridge.py aim
   python phone_bridge.py snap
@@ -40,6 +41,15 @@ ACCESSORY_REGISTER_HID = 54
 ACCESSORY_UNREGISTER_HID = 55
 ACCESSORY_SET_HID_REPORT_DESC = 56
 ACCESSORY_SEND_HID_EVENT = 57
+
+# Fixed HID IDs for this tool (IDs are scoped to a single AOA HID session)
+HID_ID_KEYBOARD = 1
+HID_ID_TOUCHSCREEN = 2
+HID_ID_SYSTEM_CONTROL = 3
+HID_ID_MOUSE = 4
+
+HID_STARTUP_DELAY = 1.2  # seconds to wait after registering HIDs (verified live)
+WAKE_PRESS_DELAY = 0.05  # seconds to hold System Wake before releasing it
 
 # Standard USB Boot Keyboard HID Report Descriptor (8-byte report)
 KEYBOARD_REPORT_DESC = bytes([
@@ -97,6 +107,29 @@ MOUSE_REPORT_DESC = bytes([
     0xC0,        #   End Collection
     0xC0,        # End Collection
 ])
+
+# System Control HID descriptor with the System Wake Up usage (1-byte report)
+SYSTEM_REPORT_DESC = bytes([
+    0x05, 0x01,  # Usage Page (Generic Desktop)
+    0x09, 0x80,  # Usage (System Control)
+    0xA1, 0x01,  # Collection (Application)
+    0x09, 0x83,  #   Usage (System Wake Up)
+    0x15, 0x00,  #   Logical Minimum (0)
+    0x25, 0x01,  #   Logical Maximum (1)
+    0x75, 0x01,  #   Report Size (1)
+    0x95, 0x01,  #   Report Count (1)
+    0x81, 0x06,  #   Input (Data, Var, Rel)
+    0x75, 0x07,  #   Report Size (7)
+    0x95, 0x01,  #   Report Count (1)
+    0x81, 0x01,  #   Input (Constant) - pad remaining bits of the byte
+    0xC0,        # End Collection
+])
+
+
+def build_wake_report(pressed):
+    """Return the 1-byte HID System Wake report (press or release)."""
+    return b"\x01" if pressed else b"\x00"
+
 
 MOD_CTRL = 0x01
 MOD_SHIFT = 0x02
@@ -286,6 +319,68 @@ def auto_detect_device(lib):
     )
 
 
+class HidSession:
+    """Manage registered AOA HID devices and always clean them up."""
+
+    def __init__(self, ctrl):
+        self._ctrl = ctrl
+        self._hid_ids = []
+        self._last_report_size = {}
+        self._ready = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def register(self, hid_id, descriptor):
+        """Register a report descriptor under hid_id, clearing any stale ID first."""
+        if hid_id in self._hid_ids:
+            raise RuntimeError(f"HID {hid_id} is already registered in this session")
+        try:
+            self._ctrl(ACCESSORY_UNREGISTER_HID, hid_id, 0)
+        except Exception:
+            pass
+        self._ctrl(ACCESSORY_REGISTER_HID, hid_id, len(descriptor))
+        # Track before setting the descriptor so close() cleans up partial setup.
+        self._hid_ids.append(hid_id)
+        self._ready = False
+        self._ctrl(ACCESSORY_SET_HID_REPORT_DESC, hid_id, 0, descriptor)
+
+    def wait_ready(self):
+        """Wait once after registration for Android to finish setting up the HIDs."""
+        if self._hid_ids and not self._ready:
+            time.sleep(HID_STARTUP_DELAY)
+            self._ready = True
+
+    def send(self, hid_id, report):
+        """Send one HID report, remembering its size for neutral cleanup."""
+        if hid_id not in self._hid_ids:
+            raise RuntimeError(f"HID {hid_id} is not registered in this session")
+        report = bytes(report)
+        self._last_report_size[hid_id] = len(report)
+        self._ctrl(ACCESSORY_SEND_HID_EVENT, hid_id, 0, report)
+
+    def close(self):
+        """Best-effort neutral report and unregister for every registered HID."""
+        for hid_id in list(self._hid_ids):
+            size = self._last_report_size.get(hid_id)
+            if size is not None:
+                try:
+                    self._ctrl(ACCESSORY_SEND_HID_EVENT, hid_id, 0, bytes(size))
+                except Exception:
+                    pass
+            try:
+                self._ctrl(ACCESSORY_UNREGISTER_HID, hid_id, 0)
+            except Exception:
+                pass
+        self._hid_ids.clear()
+        self._last_report_size.clear()
+        self._ready = False
+
+
 class PhoneBridge:
     def __init__(self, lib, vid, pid):
         self.lib = lib
@@ -343,7 +438,7 @@ class PhoneBridge:
         self.lib.libusb_close(self.h)
         self.lib.libusb_exit(self.ctx)
 
-    # --- AOA 2.0 HID Keyboard ---
+    # --- AOA 2.0 HID Keyboard & System Control ---
     def _ctrl(self, req, val, idx, data=b""):
         buf = ctypes.create_string_buffer(data, len(data)) if data else None
         r = self.lib.libusb_control_transfer(self.h, REQ_TYPE_OUT, req, val, idx, buf, len(data), 1000)
@@ -352,26 +447,20 @@ class PhoneBridge:
         return r
 
     def send_keys(self, tokens):
-        kb_id = 1
-        try:
-            self._ctrl(ACCESSORY_UNREGISTER_HID, kb_id, 0)
-        except Exception:
-            pass
-        self._ctrl(ACCESSORY_REGISTER_HID, kb_id, len(KEYBOARD_REPORT_DESC))
-        self._ctrl(ACCESSORY_SET_HID_REPORT_DESC, kb_id, 0, KEYBOARD_REPORT_DESC)
-        time.sleep(1.2)
+        with HidSession(self._ctrl) as hid:
+            hid.register(HID_ID_KEYBOARD, KEYBOARD_REPORT_DESC)
+            hid.wait_ready()
 
-        def report(mod, key):
-            self._ctrl(ACCESSORY_SEND_HID_EVENT, kb_id, 0, bytes([mod, 0, key, 0, 0, 0, 0, 0]))
+            def report(mod, key):
+                hid.send(HID_ID_KEYBOARD, bytes([mod, 0, key, 0, 0, 0, 0, 0]))
 
-        def tap(key_name, mod=0, delay=0.15):
-            code = KEY_MAP[key_name.lower()]
-            report(mod, code)
-            time.sleep(0.05)
-            report(0, 0)
-            time.sleep(delay)
+            def tap(key_name, mod=0, delay=0.15):
+                code = KEY_MAP[key_name.lower()]
+                report(mod, code)
+                time.sleep(0.05)
+                report(0, 0)
+                time.sleep(delay)
 
-        try:
             for tok in tokens:
                 if tok.startswith("sleep:"):
                     time.sleep(float(tok.split(":", 1)[1]))
@@ -400,11 +489,15 @@ class PhoneBridge:
                         tap(k, delay=0.06)
                 else:
                     tap(tok, delay=0.35)
-        finally:
-            try:
-                self._ctrl(ACCESSORY_UNREGISTER_HID, kb_id, 0)
-            except Exception:
-                pass
+
+    def send_wake(self):
+        """Send the System Wake Up HID usage (KEYCODE_WAKEUP) without toggling power."""
+        with HidSession(self._ctrl) as hid:
+            hid.register(HID_ID_SYSTEM_CONTROL, SYSTEM_REPORT_DESC)
+            hid.wait_ready()
+            hid.send(HID_ID_SYSTEM_CONTROL, build_wake_report(True))
+            time.sleep(WAKE_PRESS_DELAY)
+            hid.send(HID_ID_SYSTEM_CONTROL, build_wake_report(False))
 
     def run_aim_mode(self, step=25):
         """Interactive AOA HID Mouse + Keyboard mode for pattern unlock (inspired by u/InsaneNutter)."""
@@ -673,7 +766,7 @@ def main():
     parser.add_argument("--out", default="latest.png", help="Output PNG path (default: latest.png)")
     parser.add_argument(
         "command",
-        choices=["list", "unlock", "aim", "snap", "do", "keys", "approve-rsa"],
+        choices=["list", "wake", "unlock", "aim", "snap", "do", "keys", "approve-rsa"],
         help="Action to perform",
     )
     parser.add_argument("args", nargs="*", help="Command arguments (e.g. key tokens or password)")
@@ -711,7 +804,10 @@ def main():
     vid, pid = (ns.vid, ns.pid) if (ns.vid and ns.pid) else auto_detect_device(lib)
     bridge = PhoneBridge(lib, vid, pid)
     try:
-        if ns.command == "unlock":
+        if ns.command == "wake":
+            bridge.send_wake()
+            print("Wake key sent.")
+        elif ns.command == "unlock":
             if not ns.args:
                 raise SystemExit("Usage: python phone_bridge.py unlock <password_or_pin>")
             pw = ns.args[0]
