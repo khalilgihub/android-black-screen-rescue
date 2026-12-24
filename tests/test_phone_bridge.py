@@ -1,7 +1,7 @@
-"""Unit tests for AOA HID session cleanup, System Wake, touch primitives, and unlock."""
-# (pattern drawing and CLI coverage are included below)
+"""Unit tests for AOA HID sessions, touch primitives, unlock, MTP confirmation, and CLI."""
 
 import io
+import struct
 import sys
 import tempfile
 import unittest
@@ -34,6 +34,62 @@ class RecordingCtrl:
 def make_bridge(ctrl):
     bridge = pb.PhoneBridge.__new__(pb.PhoneBridge)
     bridge._ctrl = ctrl
+    return bridge
+
+
+class FakeUsbLib:
+    def __init__(self, claim_result=0):
+        self.claim_result = claim_result
+        self.claims = []
+        self.releases = []
+        self.closed = []
+        self.exited = []
+
+    def libusb_claim_interface(self, h, iface):
+        self.claims.append((h, iface))
+        return self.claim_result
+
+    def libusb_release_interface(self, h, iface):
+        self.releases.append((h, iface))
+        return 0
+
+    def libusb_close(self, h):
+        self.closed.append(h)
+
+    def libusb_exit(self, ctx):
+        self.exited.append(ctx)
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps = []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, delay):
+        self.sleeps.append(delay)
+        self.now += delay
+
+
+def make_mtp_bridge(pinned=False, lib=None):
+    bridge = pb.PhoneBridge.__new__(pb.PhoneBridge)
+    bridge.lib = FakeUsbLib() if lib is None else lib
+    bridge.h = 0x1234
+    bridge.ctx = "fake-ctx"
+    bridge.vid = 0x0E8D
+    bridge.pid = 0x2008
+    bridge._handle_open = True
+    bridge.txid = 1
+    bridge.claimed = False
+    bridge.mtp_iface = 0
+    bridge.ep_in = 0x81
+    bridge.ep_out = 0x01
+    bridge.pinned = pinned
+    bridge.last_wait_status = None
+    bridge.last_wait_message = ""
+    bridge.last_wait_storages = None
     return bridge
 
 
@@ -1170,6 +1226,464 @@ class UnlockTests(unittest.TestCase):
             self.assertGreaterEqual(unregisters.count((pb.ACCESSORY_UNREGISTER_HID, hid_id)), 2)
 
 
+class MtpProbeTests(unittest.TestCase):
+    def test_probe_claims_opens_gets_storage_and_cleans_up(self):
+        bridge = make_mtp_bridge()
+        storage_data = struct.pack("<II", 1, 0x10001)
+        bridge.mtp_cmd = mock.Mock(
+            side_effect=[
+                (0x2001, b""),
+                (0x2001, storage_data),
+                (0x2001, b""),
+            ]
+        )
+
+        storages = bridge.probe_mtp_storage()
+
+        self.assertEqual(storages, [0x10001])
+        self.assertEqual(
+            bridge.mtp_cmd.call_args_list,
+            [
+                mock.call(0x1002, (1,), timeout_ms=pb.MTP_PROBE_TIMEOUT_MS),
+                mock.call(0x1004, timeout_ms=pb.MTP_PROBE_TIMEOUT_MS),
+                mock.call(0x1003, timeout_ms=pb.MTP_PROBE_TIMEOUT_MS),
+            ],
+        )
+        self.assertEqual(bridge.lib.claims, [(0x1234, 0)])
+        self.assertEqual(bridge.lib.releases, [(0x1234, 0)])
+        self.assertFalse(bridge.claimed)
+
+    def test_probe_accepts_already_open_session_and_closes_it(self):
+        bridge = make_mtp_bridge()
+        bridge.mtp_cmd = mock.Mock(
+            side_effect=[
+                (0x201E, b""),
+                (0x2001, struct.pack("<II", 1, 0x20002)),
+                (0x2001, b""),
+            ]
+        )
+
+        self.assertEqual(bridge.probe_mtp_storage(), [0x20002])
+        self.assertIn(
+            mock.call(0x1002, (1,), timeout_ms=pb.MTP_PROBE_TIMEOUT_MS),
+            bridge.mtp_cmd.call_args_list,
+        )
+        self.assertEqual(bridge.mtp_cmd.call_args_list[-1][0][0], 0x1003)
+        self.assertFalse(bridge.claimed)
+
+    def test_probe_timeout_or_open_session_error_returns_none_without_closing_session(self):
+        for side_effect in (
+            pb.MtpTransportError("MTP bulk_out failed: -7", -7),
+            [(0x2002, b"")],
+        ):
+            with self.subTest(side_effect=side_effect):
+                bridge = make_mtp_bridge()
+                bridge.mtp_cmd = mock.Mock(side_effect=side_effect)
+
+                self.assertIsNone(bridge.probe_mtp_storage())
+                self.assertNotIn(
+                    0x1003,
+                    [call.args[0] for call in bridge.mtp_cmd.call_args_list],
+                )
+                self.assertEqual(bridge.lib.releases, [(0x1234, 0)])
+                self.assertFalse(bridge.claimed)
+
+    def test_probe_storage_ids_error_still_closes_opened_session(self):
+        bridge = make_mtp_bridge()
+        bridge.mtp_cmd = mock.Mock(
+            side_effect=[(0x2001, b""), (0x2008, b""), (0x2001, b"")]
+        )
+
+        self.assertIsNone(bridge.probe_mtp_storage())
+        self.assertEqual(
+            [call.args[0] for call in bridge.mtp_cmd.call_args_list],
+            [0x1002, 0x1004, 0x1003],
+        )
+        self.assertEqual(bridge.lib.releases, [(0x1234, 0)])
+        self.assertFalse(bridge.claimed)
+
+    def test_strict_probe_raises_transport_error_and_cleans_up(self):
+        bridge = make_mtp_bridge()
+        bridge.mtp_cmd = mock.Mock(
+            side_effect=pb.MtpTransportError("MTP bulk_out failed: -4", -4)
+        )
+
+        with self.assertRaises(pb.MtpTransportError) as ctx:
+            bridge._probe_mtp_storage_strict()
+
+        self.assertEqual(ctx.exception.code, -4)
+        self.assertEqual(bridge.lib.releases, [(0x1234, 0)])
+        self.assertFalse(bridge.claimed)
+        self.assertIsNone(bridge.probe_mtp_storage())
+        self.assertEqual(bridge.lib.releases, [(0x1234, 0), (0x1234, 0)])
+
+    def test_probe_returns_none_without_endpoints_and_on_claim_failure(self):
+        bridge = make_mtp_bridge()
+        bridge.ep_in = None
+        bridge.mtp_cmd = mock.Mock()
+        self.assertIsNone(bridge.probe_mtp_storage())
+        self.assertEqual(bridge.lib.claims, [])
+        bridge.mtp_cmd.assert_not_called()
+
+        lib = FakeUsbLib(claim_result=-6)
+        bridge = make_mtp_bridge(lib=lib)
+        bridge.mtp_cmd = mock.Mock()
+        self.assertIsNone(bridge.probe_mtp_storage())
+        self.assertEqual(lib.claims, [(0x1234, 0)])
+        self.assertEqual(lib.releases, [])
+        bridge.mtp_cmd.assert_not_called()
+        self.assertFalse(bridge.claimed)
+
+
+class MtpReconnectTests(unittest.TestCase):
+    def test_find_android_mtp_candidates_filters_vids_duplicates_and_non_mtp(self):
+        lib = FakeUsbLib()
+        bridge = make_mtp_bridge(lib=lib)
+        bridge.lib = lib
+        mtp_device = mock.Mock(ep_in=0x81, ep_out=0x01)
+        non_mtp = mock.Mock(ep_in=None, ep_out=None)
+
+        def fake_phone_bridge(_lib, vid, pid):
+            if (vid, pid) == (0x0E8D, 0x2008):
+                return mtp_device
+            if (vid, pid) == (0x18D1, 0x4EE2):
+                return non_mtp
+            raise RuntimeError("open failed")
+
+        with mock.patch.object(pb, "list_usb_devices", return_value=[
+            (0x0E8D, 0x2008, 0),
+            (0x0E8D, 0x2008, 0),
+            (0x18D1, 0x4EE2, 0),
+            (0x04E8, 0x6860, 0),
+            (0x1234, 0x5678, 0),
+        ]) as list_devices, \
+             mock.patch.object(pb, "PhoneBridge", side_effect=fake_phone_bridge) as cls:
+            candidates = bridge._find_android_mtp_candidates()
+
+        self.assertEqual(candidates, [(0x0E8D, 0x2008)])
+        list_devices.assert_called_once_with(lib)
+        self.assertEqual(
+            cls.call_args_list,
+            [
+                mock.call(lib, 0x0E8D, 0x2008),
+                mock.call(lib, 0x18D1, 0x4EE2),
+                mock.call(lib, 0x04E8, 0x6860),
+            ],
+        )
+        mtp_device.close.assert_called_once_with()
+        non_mtp.close.assert_called_once_with()
+
+    def test_attempt_reconnect_reopens_same_vid_pid_first(self):
+        bridge = make_mtp_bridge(pinned=True)
+        opened = []
+
+        def fake_open(vid, pid):
+            opened.append((vid, pid))
+            bridge._handle_open = True
+
+        with mock.patch.object(bridge, "_open_device", side_effect=fake_open), \
+             mock.patch.object(bridge, "_find_android_mtp_candidates") as scan:
+            ok, err, ambiguous = bridge._attempt_reconnect()
+
+        self.assertEqual((ok, err, ambiguous), (True, None, False))
+        self.assertEqual(opened, [(0x0E8D, 0x2008)])
+        self.assertEqual(bridge.lib.closed, [0x1234])
+        self.assertEqual(bridge.lib.exited, ["fake-ctx"])
+        scan.assert_not_called()
+
+    def test_attempt_reconnect_uses_unique_android_mtp_candidate_when_pid_changes(self):
+        bridge = make_mtp_bridge(pinned=False)
+        opened = []
+
+        def fake_open(vid, pid):
+            opened.append((vid, pid))
+            if (vid, pid) == (0x0E8D, 0x2008):
+                raise RuntimeError("Could not open USB device")
+            bridge.vid, bridge.pid = vid, pid
+            bridge._handle_open = True
+
+        with mock.patch.object(bridge, "_open_device", side_effect=fake_open), \
+             mock.patch.object(
+                 bridge,
+                 "_find_android_mtp_candidates",
+                 return_value=[(0x18D1, 0x4EE2)],
+             ) as scan:
+            ok, err, ambiguous = bridge._attempt_reconnect()
+
+        self.assertEqual((ok, err, ambiguous), (True, None, False))
+        self.assertEqual(opened, [(0x0E8D, 0x2008), (0x18D1, 0x4EE2)])
+        self.assertEqual((bridge.vid, bridge.pid), (0x18D1, 0x4EE2))
+        scan.assert_called_once_with()
+
+    def test_attempt_reconnect_refuses_multiple_android_mtp_candidates(self):
+        bridge = make_mtp_bridge(pinned=False)
+        with mock.patch.object(
+            bridge,
+            "_open_device",
+            side_effect=RuntimeError("Could not open USB device"),
+        ) as open_mock, \
+             mock.patch.object(
+                 bridge,
+                 "_find_android_mtp_candidates",
+                 return_value=[(0x18D1, 0x4EE2), (0x04E8, 0x6860)],
+             ):
+            ok, err, ambiguous = bridge._attempt_reconnect()
+
+        self.assertFalse(ok)
+        self.assertTrue(ambiguous)
+        self.assertIn("multiple Android devices", err)
+        self.assertIn("18d1:4ee2", err)
+        self.assertIn("04e8:6860", err)
+        open_mock.assert_called_once_with(0x0E8D, 0x2008)
+
+
+class MtpWaitTests(unittest.TestCase):
+    def test_wait_for_unlock_times_out_unconfirmed_without_reconnecting(self):
+        bridge = make_mtp_bridge()
+        clock = FakeClock()
+        with mock.patch.object(
+            bridge, "_probe_mtp_storage_strict", return_value=None
+        ) as probe, \
+             mock.patch.object(bridge, "_attempt_reconnect") as reconnect, \
+             mock.patch.object(pb.time, "monotonic", clock.monotonic), \
+             mock.patch.object(pb.time, "sleep", clock.sleep):
+            status = bridge.wait_for_unlock(1.0)
+
+        self.assertEqual(status, "timeout")
+        self.assertEqual(bridge.last_wait_status, "timeout")
+        self.assertIsNone(bridge.last_wait_storages)
+        self.assertEqual(probe.call_count, 3)
+        reconnect.assert_not_called()
+        self.assertEqual(clock.sleeps, [0.5, 0.5])
+        msg = bridge.last_wait_message
+        self.assertIn("Unlock unconfirmed", msg)
+        for phrase in ("credential", "locked", "Charging only", "blocked"):
+            self.assertIn(phrase, msg)
+
+    def test_wait_for_unlock_confirms_after_storage_appears_on_nth_poll(self):
+        bridge = make_mtp_bridge()
+        clock = FakeClock()
+        with mock.patch.object(
+            bridge,
+            "_probe_mtp_storage_strict",
+            side_effect=[None, None, [0x10001, 0x10002]],
+        ) as probe, \
+             mock.patch.object(pb.time, "monotonic", clock.monotonic), \
+             mock.patch.object(pb.time, "sleep", clock.sleep):
+            status = bridge.wait_for_unlock(2.0)
+
+        self.assertEqual(status, "confirmed")
+        self.assertEqual(bridge.last_wait_status, "confirmed")
+        self.assertEqual(bridge.last_wait_storages, [0x10001, 0x10002])
+        self.assertEqual(probe.call_count, 3)
+        self.assertEqual(clock.sleeps, [0.5, 0.5])
+        self.assertIn("Unlock confirmed", bridge.last_wait_message)
+        self.assertIn("2 storage", bridge.last_wait_message)
+
+    def test_wait_for_unlock_treats_libusb_timeout_as_unconfirmed_not_error(self):
+        bridge = make_mtp_bridge()
+        clock = FakeClock()
+        with mock.patch.object(
+            bridge,
+            "_probe_mtp_storage_strict",
+            side_effect=pb.MtpTransportError("MTP bulk_out failed: -7", -7),
+        ) as probe, \
+             mock.patch.object(bridge, "_attempt_reconnect") as reconnect, \
+             mock.patch.object(pb.time, "monotonic", clock.monotonic), \
+             mock.patch.object(pb.time, "sleep", clock.sleep):
+            status = bridge.wait_for_unlock(0.5)
+
+        self.assertEqual(status, "timeout")
+        self.assertEqual(probe.call_count, 2)
+        reconnect.assert_not_called()
+        self.assertEqual(clock.sleeps, [0.5])
+
+    def test_wait_for_unlock_reconnects_on_usb_error_and_confirms(self):
+        bridge = make_mtp_bridge()
+        clock = FakeClock()
+        opened = []
+
+        def fake_open(vid, pid):
+            opened.append((vid, pid))
+            bridge._handle_open = True
+
+        with mock.patch.object(
+            bridge,
+            "_probe_mtp_storage_strict",
+            side_effect=[
+                pb.MtpTransportError("MTP bulk_out failed: -4", -4),
+                [0x10001],
+            ],
+        ) as probe, \
+             mock.patch.object(bridge, "_open_device", side_effect=fake_open), \
+             mock.patch.object(bridge, "_find_android_mtp_candidates") as scan, \
+             mock.patch.object(pb.time, "monotonic", clock.monotonic), \
+             mock.patch.object(pb.time, "sleep", clock.sleep):
+            status = bridge.wait_for_unlock(1.0)
+
+        self.assertEqual(status, "confirmed")
+        self.assertEqual(opened, [(0x0E8D, 0x2008)])
+        self.assertEqual(probe.call_count, 2)
+        scan.assert_not_called()
+        self.assertEqual(clock.sleeps, [])
+        self.assertEqual(bridge.last_wait_storages, [0x10001])
+
+    def test_wait_for_unlock_reconnect_after_pid_change_confirms(self):
+        bridge = make_mtp_bridge(pinned=False)
+        clock = FakeClock()
+        opened = []
+
+        def fake_open(vid, pid):
+            opened.append((vid, pid))
+            if (vid, pid) == (0x0E8D, 0x2008):
+                raise RuntimeError("Could not open USB device")
+            bridge.vid, bridge.pid = vid, pid
+            bridge._handle_open = True
+
+        with mock.patch.object(
+            bridge,
+            "_probe_mtp_storage_strict",
+            side_effect=[
+                pb.MtpTransportError("MTP bulk_in header failed: -4", -4),
+                [0x10001],
+            ],
+        ), \
+             mock.patch.object(bridge, "_open_device", side_effect=fake_open), \
+             mock.patch.object(
+                 bridge,
+                 "_find_android_mtp_candidates",
+                 return_value=[(0x18D1, 0x4EE2)],
+             ), \
+             mock.patch.object(pb.time, "monotonic", clock.monotonic), \
+             mock.patch.object(pb.time, "sleep", clock.sleep):
+            status = bridge.wait_for_unlock(1.0)
+
+        self.assertEqual(status, "confirmed")
+        self.assertEqual(opened, [(0x0E8D, 0x2008), (0x18D1, 0x4EE2)])
+        self.assertEqual((bridge.vid, bridge.pid), (0x18D1, 0x4EE2))
+        self.assertEqual(clock.sleeps, [])
+
+    def test_wait_for_unlock_reconnect_retry_probe_error_is_reported(self):
+        bridge = make_mtp_bridge()
+        clock = FakeClock()
+
+        def fake_open(vid, pid):
+            bridge._handle_open = True
+
+        with mock.patch.object(
+            bridge,
+            "_probe_mtp_storage_strict",
+            side_effect=[
+                pb.MtpTransportError("MTP bulk_out failed: -4", -4),
+                RuntimeError("Unexpected MTP packet type 9, code 0x2001"),
+            ],
+        ) as probe, \
+             mock.patch.object(bridge, "_open_device", side_effect=fake_open), \
+             mock.patch.object(pb.time, "monotonic", clock.monotonic), \
+             mock.patch.object(pb.time, "sleep", clock.sleep):
+            status = bridge.wait_for_unlock(1.0)
+
+        self.assertEqual(status, "error")
+        self.assertEqual(bridge.last_wait_status, "error")
+        self.assertEqual(probe.call_count, 2)
+        self.assertEqual(clock.sleeps, [])
+        self.assertIn("MTP probe error", bridge.last_wait_message)
+        self.assertIn("Unexpected MTP packet type", bridge.last_wait_message)
+
+    def test_wait_for_unlock_ambiguous_reconnect_returns_error_immediately(self):
+        bridge = make_mtp_bridge(pinned=False)
+        clock = FakeClock()
+        with mock.patch.object(
+            bridge,
+            "_probe_mtp_storage_strict",
+            side_effect=pb.MtpTransportError("MTP bulk_out failed: -4", -4),
+        ) as probe, \
+             mock.patch.object(
+                 bridge,
+                 "_open_device",
+                 side_effect=RuntimeError("Could not open USB device"),
+             ), \
+             mock.patch.object(
+                 bridge,
+                 "_find_android_mtp_candidates",
+                 return_value=[(0x18D1, 0x4EE2), (0x04E8, 0x6860)],
+             ), \
+             mock.patch.object(pb.time, "monotonic", clock.monotonic), \
+             mock.patch.object(pb.time, "sleep", clock.sleep):
+            status = bridge.wait_for_unlock(5.0)
+
+        self.assertEqual(status, "error")
+        self.assertEqual(bridge.last_wait_status, "error")
+        self.assertEqual(probe.call_count, 1)
+        self.assertEqual(clock.sleeps, [])
+        self.assertIn("unconfirmed", bridge.last_wait_message)
+        self.assertIn("multiple Android devices", bridge.last_wait_message)
+
+    def test_wait_for_unlock_pinned_device_failure_does_not_scan_and_returns_error(self):
+        bridge = make_mtp_bridge(pinned=True)
+        clock = FakeClock()
+        with mock.patch.object(
+            bridge,
+            "_probe_mtp_storage_strict",
+            side_effect=pb.MtpTransportError("MTP bulk_out failed: -4", -4),
+        ) as probe, \
+             mock.patch.object(
+                 bridge,
+                 "_open_device",
+                 side_effect=RuntimeError("Could not open USB device"),
+             ) as open_mock, \
+             mock.patch.object(bridge, "_find_android_mtp_candidates") as scan, \
+             mock.patch.object(pb.time, "monotonic", clock.monotonic), \
+             mock.patch.object(pb.time, "sleep", clock.sleep):
+            status = bridge.wait_for_unlock(0.1)
+
+        self.assertEqual(status, "error")
+        self.assertEqual(probe.call_count, 1)
+        self.assertGreaterEqual(open_mock.call_count, 1)
+        scan.assert_not_called()
+        self.assertIn("pinned device", bridge.last_wait_message)
+        self.assertIn("USB/device error", bridge.last_wait_message)
+
+    def test_wait_for_unlock_retries_until_reconnect_finds_device(self):
+        bridge = make_mtp_bridge(pinned=True)
+        clock = FakeClock()
+        attempts = []
+
+        def fake_open(vid, pid):
+            attempts.append((vid, pid))
+            if len(attempts) == 1:
+                raise RuntimeError("still enumerating")
+            bridge._handle_open = True
+
+        with mock.patch.object(
+            bridge,
+            "_probe_mtp_storage_strict",
+            side_effect=[
+                pb.MtpTransportError("MTP bulk_out failed: -4", -4),
+                [0x10001],
+            ],
+        ), \
+             mock.patch.object(bridge, "_open_device", side_effect=fake_open), \
+             mock.patch.object(pb.time, "monotonic", clock.monotonic), \
+             mock.patch.object(pb.time, "sleep", clock.sleep):
+            status = bridge.wait_for_unlock(2.0)
+
+        self.assertEqual(status, "confirmed")
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(clock.sleeps, [0.5])
+
+    def test_wait_for_unlock_rejects_invalid_timeout_before_probing(self):
+        for bad in (0, -1, float("nan"), float("inf"), float("-inf")):
+            with self.subTest(bad=bad):
+                bridge = make_mtp_bridge()
+                with mock.patch.object(
+                    bridge, "_probe_mtp_storage_strict"
+                ) as probe:
+                    with self.assertRaises(ValueError):
+                        bridge.wait_for_unlock(bad)
+                probe.assert_not_called()
+
+
 class CliTests(unittest.TestCase):
     def _run_main(self, argv, bridge):
         stdout = io.StringIO()
@@ -1313,6 +1827,162 @@ class CliTests(unittest.TestCase):
             ["phone_bridge.py", "unlock", "1234", "extra"],
             ["phone_bridge.py", "unlock", ""],
             ["phone_bridge.py", "unlock", "badé"],
+        ):
+            with self.subTest(argv=argv):
+                self._run_main_error(argv)
+
+    def test_unlock_wait_prechecks_then_unlocks_and_polls_mtp(self):
+        bridge = mock.Mock()
+        bridge.probe_mtp_storage.return_value = None
+        bridge.wait_for_unlock.return_value = "confirmed"
+        bridge.last_wait_message = "Unlock confirmed: MTP storage is exposed (1 storage(s))."
+        self._run_main(
+            [
+                "phone_bridge.py",
+                "unlock",
+                "1234",
+                "--wait",
+                "--wait-timeout",
+                "2.5",
+            ],
+            bridge,
+        )
+
+        bridge.probe_mtp_storage.assert_called_once_with()
+        bridge.unlock.assert_called_once_with("1234", enter=True)
+        bridge.wait_for_unlock.assert_called_once_with(2.5)
+        bridge.close.assert_called_once_with()
+        self.assertIn("Unlock confirmed", self.last_stdout)
+        self.assertEqual(self.last_stderr, "")
+
+    def test_unlock_wait_skips_input_if_already_unlocked(self):
+        bridge = mock.Mock()
+        bridge.probe_mtp_storage.return_value = [0x10001]
+        self._run_main(["phone_bridge.py", "unlock", "1234", "--wait"], bridge)
+
+        bridge.probe_mtp_storage.assert_called_once_with()
+        bridge.unlock.assert_not_called()
+        bridge.send_keys.assert_not_called()
+        bridge.wait_for_unlock.assert_not_called()
+        bridge.close.assert_called_once_with()
+        self.assertIn("already unlocked", self.last_stdout)
+        self.assertNotIn("1234", self.last_stdout)
+
+    def test_unlock_wait_timeout_message_is_unconfirmed_not_error(self):
+        bridge = mock.Mock()
+        bridge.probe_mtp_storage.return_value = None
+        bridge.wait_for_unlock.return_value = "timeout"
+        bridge.last_wait_message = (
+            "Unlock unconfirmed: no MTP storage appeared within 10 s. "
+            "Charging only mode can prevent MTP."
+        )
+        self._run_main(["phone_bridge.py", "unlock", "1234", "--wait"], bridge)
+
+        bridge.wait_for_unlock.assert_called_once_with(10.0)
+        bridge.close.assert_called_once_with()
+        self.assertIn("Unlock unconfirmed", self.last_stdout)
+        self.assertEqual(self.last_stderr, "")
+
+    def test_unlock_wait_error_message_goes_to_stderr(self):
+        bridge = mock.Mock()
+        bridge.probe_mtp_storage.return_value = None
+        bridge.wait_for_unlock.return_value = "error"
+        bridge.last_wait_message = "Unlock unconfirmed: USB/device error: gone"
+        self._run_main(["phone_bridge.py", "unlock", "1234", "--wait"], bridge)
+
+        bridge.close.assert_called_once_with()
+        self.assertIn("USB/device error", self.last_stderr)
+        self.assertNotIn("USB/device error", self.last_stdout)
+
+    def test_legacy_unlock_wait_sends_keys_then_waits(self):
+        bridge = mock.Mock()
+        bridge.probe_mtp_storage.return_value = None
+        bridge.wait_for_unlock.return_value = "confirmed"
+        bridge.last_wait_message = "Unlock confirmed: MTP storage is exposed (1 storage(s))."
+        self._run_main(
+            ["phone_bridge.py", "unlock", "1234", "--legacy", "--wait"],
+            bridge,
+        )
+
+        bridge.send_keys.assert_called_once_with(
+            ["space", "sleep:0.8", "space", "sleep:0.8", "backspace*12", "text:1234", "enter"]
+        )
+        bridge.unlock.assert_not_called()
+        bridge.wait_for_unlock.assert_called_once_with(10.0)
+        bridge.close.assert_called_once_with()
+        self.assertIn("Legacy unlock sequence sent.", self.last_stdout)
+        self.assertIn("Unlock confirmed", self.last_stdout)
+
+    def test_pattern_wait_draws_then_polls_mtp_without_echoing_pattern(self):
+        bridge = mock.Mock()
+        bridge.probe_mtp_storage.return_value = None
+        bridge.wait_for_unlock.return_value = "confirmed"
+        bridge.last_wait_message = "Unlock confirmed: MTP storage is exposed (1 storage(s))."
+        self._run_main(
+            [
+                "phone_bridge.py",
+                "pattern",
+                "1235789",
+                "--grid",
+                "0.10,0.456,0.90,0.83",
+                "--wait",
+            ],
+            bridge,
+        )
+
+        bridge.draw_pattern.assert_called_once_with(
+            "1235789", (0.1, 0.456, 0.9, 0.83)
+        )
+        bridge.wait_for_unlock.assert_called_once_with(10.0)
+        bridge.close.assert_called_once_with()
+        self.assertEqual(self.last_stderr, "")
+        self.assertNotIn("1235789", self.last_stdout)
+        self.assertIn("Pattern sequence sent", self.last_stdout)
+        self.assertIn("Unlock confirmed", self.last_stdout)
+
+    def test_wait_command_passes_pinned_flag_with_explicit_vid_pid(self):
+        bridge = mock.Mock()
+        bridge.probe_mtp_storage.return_value = None
+        bridge.wait_for_unlock.return_value = "confirmed"
+        bridge.last_wait_message = "Unlock confirmed: MTP storage is exposed (1 storage(s))."
+        find, load, detect, bridge_cls = self._run_main(
+            [
+                "phone_bridge.py",
+                "--vid",
+                "0x0E8D",
+                "--pid",
+                "0x2008",
+                "unlock",
+                "1234",
+                "--wait",
+            ],
+            bridge,
+        )
+
+        detect.assert_not_called()
+        bridge_cls.assert_called_once_with(
+            "fake-lib", 0x0E8D, 0x2008, pinned=True
+        )
+        bridge.probe_mtp_storage.assert_called_once_with()
+        bridge.unlock.assert_called_once_with("1234", enter=True)
+        bridge.wait_for_unlock.assert_called_once_with(10.0)
+        bridge.close.assert_called_once_with()
+
+    def test_wait_timeout_rejected_before_device_open(self):
+        for argv in (
+            ["phone_bridge.py", "unlock", "1234", "--wait", "--wait-timeout", "0"],
+            ["phone_bridge.py", "unlock", "1234", "--wait", "--wait-timeout=-1"],
+            [
+                "phone_bridge.py",
+                "pattern",
+                "1235789",
+                "--grid",
+                "0,0.41,1,0.86",
+                "--wait",
+                "--wait-timeout",
+                "nan",
+            ],
+            ["phone_bridge.py", "wake", "--wait-timeout", "inf"],
         ):
             with self.subTest(argv=argv):
                 self._run_main_error(argv)

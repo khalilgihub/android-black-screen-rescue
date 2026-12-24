@@ -49,6 +49,7 @@ Before trying this, keep a few real-world Android security limits in mind:
 - **PIN / Password vs. Pattern lock:** `phone_bridge.py unlock` wakes the screen, uses an **absolute touchscreen swipe-up** to reveal the lock prompt, then types your **PIN or text password** with a virtual USB keyboard (all printable US-ASCII characters, including uppercase and symbols like `@ _ ! ~ { }`). For 3×3 **pattern locks**, `phone_bridge.py pattern` wakes, swipes up, and draws a calibrated pattern as a single absolute-touch drag (the default grid is uncalibrated — pass a verified `--grid`/`--grid-profile`; see Step 2). The interactive AOA HID mouse mode (`python phone_bridge.py aim` — inspired by `u/InsaneNutter`, live-tested on a real phone!) remains available as a fallback, as does a working **fingerprint sensor** (if AFU).
 - **No screenshots while locked (`FLAG_SECURE` + locked MTP):** Android blocks both `PrintScreen` (`FLAG_SECURE`) and MTP storage while the phone is locked (including on the PIN/password/pattern screen). That means no script or AI can see the lock screen or pattern grid *before* unlocking — live screenshots start working once the phone is unlocked and exposing MTP.
 - **MTP storage required for live screenshots:** The `PrintScreen` + raw MTP screenshot pull (`latest.png`) requires the phone to be in **File transfer (MTP)** mode once unlocked. If your phone defaults to **Charging only** (MTP times out with `-7`), you can still send AOA HID keyboard/mouse input, but you won't get live screenshots until USB mode is switched to File transfer.
+- **MTP unlock confirmation (`--wait`):** `unlock ... --wait` and `pattern ... --wait` poll MTP (every ~0.5 s up to `--wait-timeout SECONDS`, default 10) and print `Unlock confirmed` only when storage is exposed. With `--wait`, the command first probes MTP and skips sending input if the phone is already unlocked (MTP already exposed). An `Unlock unconfirmed` timeout is **not** proof of a wrong credential: the phone may still be locked/asleep, or USB may be in Charging only mode or blocked by the OEM. If USB re-enumerates during unlock, the wait loop reopens the same device, or — when `--vid`/`--pid` were not pinned explicitly — follows the only known Android device exposing MTP endpoints; multiple matches fail clearly instead of guessing.
 - **Other secure screens (`FLAG_SECURE`):** Banking apps, password prompts, and hidden-app unlock dialogs also block `PrintScreen` — this is standard Android security.
 
 ---
@@ -98,17 +99,22 @@ Look for the line marked `<-- likely Android` (e.g. `VID=0x0E8D PID=0x2008`). `p
 **For PIN or Password (default touchscreen unlock):**
 ```bash
 python phone_bridge.py unlock YOUR_PASSWORD_OR_PIN
+# optionally confirm unlock through MTP (File transfer mode):
+python phone_bridge.py unlock YOUR_PASSWORD_OR_PIN --wait
 ```
 > **How it works:** Registers virtual System Wake + absolute touchscreen + keyboard HIDs in one session → sends System Wake → swipes up (`0.5, 0.82 → 0.5, 0.22`) → waits for the lock-screen prompt → types your PIN/password → presses `Enter`.
 >
 > - Password/PIN typing supports **all printable US-ASCII characters** on a **US-QWERTY** layout, including uppercase and symbols such as `@ _ ! ~ { } [ ] ? + =`.
 > - Add `--no-enter` if your phone auto-confirms the PIN and you don't want a final `Enter` keypress.
+> - Add `--wait` to confirm through MTP when the phone is in File transfer mode: it first skips input if MTP storage is already exposed (already unlocked), otherwise waits up to `--wait-timeout SECONDS` (default 10) for storage to appear. `Unlock unconfirmed` means MTP did not confirm — not necessarily a wrong credential (still locked, asleep, Charging only, or USB blocked).
 > - Add `--legacy` to use the old keyboard-only `Space` → `Space` → `Backspace × 12` → type → `Enter` sequence (on the test phone this works when the lock screen is already awake; prefer the default touchscreen flow from a screen-off phone).
 > - The lock screen is still `FLAG_SECURE` and cannot be screenshotted before unlock — this command types your existing credential; it does not bypass the lock screen.
 
 **For Pattern Lock (3×3 grid) — Calibrated Absolute Touchscreen:**
 ```bash
 python phone_bridge.py pattern 1235789 --grid-profile pattern_grid.json
+# optionally confirm unlock through MTP:
+python phone_bridge.py pattern 1235789 --grid-profile pattern_grid.json --wait
 # or pass bounds directly (example verified on CMF Phone 1 portrait):
 python phone_bridge.py pattern 1235789 --grid 0.10,0.456,0.90,0.83
 ```
@@ -206,8 +212,8 @@ adb pull -a /storage/emulated/0/Pictures/Screenshots ./backup/Screenshots
 | `python phone_bridge.py wake` | Send only the AOA HID System Wake key (wakes screen without toggling power or typing) |
 | `python phone_bridge.py tap <x> <y>` | Tap a normalized screen coordinate (`0..1`) with the absolute touchscreen |
 | `python phone_bridge.py swipe <x0> <y0> <x1> <y1> [ms]` | Drag between normalized screen coordinates with the absolute touchscreen (default 280 ms) |
-| `python phone_bridge.py unlock <pw>` | Default unlock: System Wake → touchscreen swipe-up → type PIN/password → Enter (`--no-enter`, `--legacy`) |
-| `python phone_bridge.py pattern <digits> [--grid x0,y0,x1,y1] [--grid-profile FILE] [--bouncer-delay-ms MS]` | Draw one calibrated 3×3 pattern: System Wake → touchscreen swipe-up → continuous drag (warns if using uncalibrated default grid; no auto-retry) |
+| `python phone_bridge.py unlock <pw> [--wait] [--wait-timeout SECONDS]` | Default unlock: System Wake → touchscreen swipe-up → type PIN/password → Enter (`--no-enter`, `--legacy`; `--wait` confirms via MTP and skips input if already unlocked) |
+| `python phone_bridge.py pattern <digits> [--grid x0,y0,x1,y1] [--grid-profile FILE] [--bouncer-delay-ms MS] [--wait] [--wait-timeout SECONDS]` | Draw one calibrated 3×3 pattern: System Wake → touchscreen swipe-up → continuous drag (warns if using uncalibrated default grid; no auto-retry; `--wait` confirms via MTP) |
 | `python phone_bridge.py aim [step]` | Interactive AOA HID mouse mode (`wasd`/`qezc`/`space`) for pattern locks (fallback) |
 | `python phone_bridge.py snap` | Press `PrintScreen` over AOA HID and pull the new screenshot to `latest.png` |
 | `python phone_bridge.py do <tokens...>` | Send keys/text, press `PrintScreen`, and pull `latest.png` |
@@ -231,6 +237,7 @@ adb pull -a /storage/emulated/0/Pictures/Screenshots ./backup/Screenshots
 - **Focus resets between `phone_bridge.py` runs:** Unregistering the virtual HID keyboard causes Android to clear focus. Always combine your navigation + `enter` in the **same** `do` command (e.g., `do tab*2 down*25 enter`).
 - **Settings Search doesn't find "Build number":** Some OEMs (like Nothing OS) don't index `Build number` in Settings Search. Navigate via **Settings → About phone → Software info / OS banner → Build number** instead.
 - **Pattern command misses dots or phone is locked out:** The default pattern grid is only an uncalibrated portrait approximation. Calibrate `--grid` / `--grid-profile` on a phone with a working display and use one attempt per command; repeated wrong patterns count toward Android's pattern lockout.
+- **`--wait` prints `Unlock unconfirmed`:** MTP storage did not appear within the timeout. This does **not** prove the password/PIN/pattern was wrong: the phone may still be locked, the screen asleep, or USB set to **Charging only** / blocked by the device (also expected on BFU/Samsung/Pixel restrictions). Switch USB mode to File transfer and retry `snap`/`do`, or check the phone directly. Charging-only phones never expose MTP, so `--wait` can't confirm unlock there; the unlock input itself may still have worked.
 - **Black screen in `scrcpy` on Hidden Apps / Banking Apps:** That is Android's `FLAG_SECURE` working as intended. You can still type your password blindly into the black `scrcpy` window and press `Enter` to unlock it.
 
 ---

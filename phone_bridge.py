@@ -20,9 +20,10 @@ Usage:
   python phone_bridge.py swipe 0.5 0.82 0.5 0.22 280
   python phone_bridge.py unlock <password>
   python phone_bridge.py unlock <password> --no-enter
+  python phone_bridge.py unlock <password> --wait
   python phone_bridge.py unlock <password> --legacy
   python phone_bridge.py pattern 1235789 --grid-profile pattern_grid.json
-  python phone_bridge.py pattern 1235789 --grid 0.10,0.456,0.90,0.83
+  python phone_bridge.py pattern 1235789 --grid 0.10,0.456,0.90,0.83 --wait
   python phone_bridge.py aim
   python phone_bridge.py snap
   python phone_bridge.py do meta+i sleep:1.0 tab enter
@@ -88,6 +89,12 @@ PATTERN_SEGMENT_DURATION_MS = 60
 PATTERN_DOT_HOLD_DELAY = 0.025
 PATTERN_POST_UP_DELAY = 0.3
 PATTERN_BOUNCER_DELAY = 1.5  # extra settle time for pattern bouncer/grid transition
+
+# MTP unlock confirmation polling
+DEFAULT_WAIT_TIMEOUT = 10.0  # seconds to poll for MTP storage after unlock
+MTP_WAIT_POLL_INTERVAL = 0.5  # seconds between MTP storage probes
+MTP_PROBE_TIMEOUT_MS = 1000  # short timeout so locked/Charging-only polls stay responsive
+LIBUSB_ERROR_TIMEOUT = -7
 
 # Standard USB Boot Keyboard HID Report Descriptor (8-byte report)
 KEYBOARD_REPORT_DESC = bytes([
@@ -679,27 +686,80 @@ class HidSession:
         self._ready = False
 
 
+class MtpTransportError(RuntimeError):
+    """USB transport failure during MTP I/O, carrying the libusb status code."""
+
+    def __init__(self, message, code=None):
+        super().__init__(message)
+        self.code = code
+
+
 class PhoneBridge:
-    def __init__(self, lib, vid, pid):
+    def __init__(self, lib, vid, pid, pinned=False):
         self.lib = lib
-        self.vid = vid
-        self.pid = pid
+        self.pinned = pinned
+        self._handle_open = False
         self.ctx = ctypes.c_void_p()
-        if lib.libusb_init(ctypes.byref(self.ctx)) != 0:
+        self.h = None
+        self.claimed = False
+        self.mtp_iface = 0
+        self.ep_in = None
+        self.ep_out = None
+        self.last_wait_status = None
+        self.last_wait_message = ""
+        self.last_wait_storages = None
+        self._open_device(vid, pid)
+
+    def _open_device(self, vid, pid):
+        ctx = ctypes.c_void_p()
+        if self.lib.libusb_init(ctypes.byref(ctx)) != 0:
             raise RuntimeError("libusb_init failed")
-        self.h = lib.libusb_open_device_with_vid_pid(self.ctx, vid, pid)
-        if not self.h:
-            lib.libusb_exit(self.ctx)
+        h = self.lib.libusb_open_device_with_vid_pid(ctx, vid, pid)
+        if not h:
+            self.lib.libusb_exit(ctx)
             raise RuntimeError(
                 f"Could not open USB device {vid:04x}:{pid:04x}. "
                 "On Windows, bind the device to WinUSB via Zadig (and stop adb if running)."
             )
+        self.vid = vid
+        self.pid = pid
+        self.ctx = ctx
+        self.h = h
+        self._handle_open = True
         self.txid = 1
         self.claimed = False
         self.mtp_iface = 0
         self.ep_in = None
         self.ep_out = None
-        self._discover_mtp_endpoints()
+        try:
+            self._discover_mtp_endpoints()
+        except Exception:
+            self._close_device()
+            raise
+
+    def _close_device(self):
+        """Best-effort release and close of the current USB handle (idempotent)."""
+        if not self._handle_open:
+            return
+        if self.claimed:
+            try:
+                self.lib.libusb_release_interface(self.h, self.mtp_iface)
+            except Exception:
+                pass
+            self.claimed = False
+        h = self.h
+        ctx = self.ctx
+        self._handle_open = False
+        self.h = None
+        self.ctx = ctypes.c_void_p()
+        try:
+            if h:
+                self.lib.libusb_close(h)
+        finally:
+            try:
+                self.lib.libusb_exit(ctx)
+            except Exception:
+                pass
 
     def _discover_mtp_endpoints(self):
         buf = ctypes.create_string_buffer(512)
@@ -731,10 +791,7 @@ class PhoneBridge:
             i += length
 
     def close(self):
-        if self.claimed:
-            self.lib.libusb_release_interface(self.h, self.mtp_iface)
-        self.lib.libusb_close(self.h)
-        self.lib.libusb_exit(self.ctx)
+        self._close_device()
 
     # --- AOA 2.0 HID Keyboard, Touchscreen & System Control ---
     def _ctrl(self, req, val, idx, data=b""):
@@ -1047,41 +1104,43 @@ class PhoneBridge:
             print("Exited aim mode cleanly.")
 
     # --- Raw MTP over Bulk Endpoints ---
-    def _bulk_out(self, data):
+    def _bulk_out(self, data, timeout_ms=5000):
         tx = ctypes.c_int(0)
-        r = self.lib.libusb_bulk_transfer(self.h, self.ep_out, data, len(data), ctypes.byref(tx), 5000)
+        r = self.lib.libusb_bulk_transfer(self.h, self.ep_out, data, len(data), ctypes.byref(tx), timeout_ms)
         if r != 0:
-            raise RuntimeError(f"MTP bulk_out failed: {r}")
+            raise MtpTransportError(f"MTP bulk_out failed: {r}", r)
 
-    def _bulk_read_packet(self):
+    def _bulk_read_packet(self, timeout_ms=10000):
         chunk_size = 65536
         buf = ctypes.create_string_buffer(chunk_size)
         rx = ctypes.c_int(0)
-        r = self.lib.libusb_bulk_transfer(self.h, self.ep_in, buf, chunk_size, ctypes.byref(rx), 10000)
+        r = self.lib.libusb_bulk_transfer(self.h, self.ep_in, buf, chunk_size, ctypes.byref(rx), timeout_ms)
         if r != 0:
-            raise RuntimeError(f"MTP bulk_in header failed: {r}")
+            raise MtpTransportError(f"MTP bulk_in header failed: {r}", r)
         data = bytearray(buf.raw[: rx.value])
         if len(data) < 12:
-            raise RuntimeError(f"Short MTP packet: {len(data)} bytes")
+            raise MtpTransportError(f"Short MTP packet: {len(data)} bytes", None)
         plen, ptype, pcode, ptx = struct.unpack_from("<IHHI", data, 0)
         while len(data) < plen:
-            r = self.lib.libusb_bulk_transfer(self.h, self.ep_in, buf, chunk_size, ctypes.byref(rx), 10000)
+            r = self.lib.libusb_bulk_transfer(self.h, self.ep_in, buf, chunk_size, ctypes.byref(rx), timeout_ms)
             if r != 0:
-                raise RuntimeError(f"MTP bulk_in continuation failed: {r}")
+                raise MtpTransportError(f"MTP bulk_in continuation failed: {r}", r)
             data.extend(buf.raw[: rx.value])
         return ptype, pcode, ptx, bytes(data[12:plen])
 
-    def mtp_cmd(self, code, params=()):
+    def mtp_cmd(self, code, params=(), timeout_ms=None):
+        out_timeout_ms = 5000 if timeout_ms is None else timeout_ms
+        in_timeout_ms = 10000 if timeout_ms is None else timeout_ms
         txid = self.txid
         self.txid += 1
         plen = 12 + 4 * len(params)
         pkt = struct.pack("<IHHI" + "I" * len(params), plen, 1, code, txid, *params)
-        self._bulk_out(pkt)
-        ptype, pcode, ptx, payload = self._bulk_read_packet()
+        self._bulk_out(pkt, timeout_ms=out_timeout_ms)
+        ptype, pcode, ptx, payload = self._bulk_read_packet(timeout_ms=in_timeout_ms)
         data = b""
         if ptype == 2:  # DATA phase
             data = payload
-            ptype, pcode, ptx, payload = self._bulk_read_packet()
+            ptype, pcode, ptx, payload = self._bulk_read_packet(timeout_ms=in_timeout_ms)
         if ptype != 3:
             raise RuntimeError(f"Unexpected MTP packet type {ptype}, code 0x{pcode:04x}")
         return pcode, data
@@ -1166,6 +1225,235 @@ class PhoneBridge:
             self.lib.libusb_release_interface(self.h, self.mtp_iface)
             self.claimed = False
 
+    # --- MTP unlock confirmation ---
+    def _probe_mtp_storage_strict(self):
+        """Return MTP storage IDs, None if none exposed, or raise on USB errors.
+
+        Leaf MTP-level refusals (locked / no session) and libusb timeouts return
+        None; transport failures propagate as MtpTransportError so the wait loop
+        can attempt a reconnect after USB re-enumeration.
+        """
+        if not getattr(self, "_handle_open", False):
+            return None
+        if not self.ep_in or not self.ep_out:
+            return None
+        session_open = False
+        try:
+            if not self.claimed:
+                r = self.lib.libusb_claim_interface(self.h, self.mtp_iface)
+                if r != 0:
+                    raise MtpTransportError(
+                        f"claim_interface({self.mtp_iface}) failed: {r}. "
+                        "Ensure WinUSB is bound via Zadig.",
+                        r,
+                    )
+                self.claimed = True
+            try:
+                code, _ = self.mtp_cmd(
+                    0x1002, (1,), timeout_ms=MTP_PROBE_TIMEOUT_MS
+                )
+                if code not in (0x2001, 0x201E):  # OK or Session Already Open
+                    return None
+                session_open = True
+                code, data = self.mtp_cmd(0x1004, timeout_ms=MTP_PROBE_TIMEOUT_MS)
+            except MtpTransportError as exc:
+                if exc.code == LIBUSB_ERROR_TIMEOUT:
+                    return None
+                raise
+            if code != 0x2001:
+                return None
+            storages = self._parse_u32_array(data)
+            return storages or None
+        finally:
+            if self.claimed:
+                if session_open:
+                    try:
+                        self.mtp_cmd(0x1003, timeout_ms=MTP_PROBE_TIMEOUT_MS)
+                    except Exception:
+                        pass
+                try:
+                    self.lib.libusb_release_interface(self.h, self.mtp_iface)
+                except Exception:
+                    pass
+                self.claimed = False
+
+    def probe_mtp_storage(self):
+        """Return exposed MTP storage IDs, or None if unavailable (locked/Charging only)."""
+        try:
+            return self._probe_mtp_storage_strict()
+        except Exception:
+            return None
+
+    def _find_android_mtp_candidates(self):
+        """Return known Android (VID, PID) pairs that expose MTP bulk endpoints."""
+        candidates = []
+        seen = set()
+        try:
+            devices = list_usb_devices(self.lib)
+        except Exception:
+            return candidates
+        for vid, pid, _ in devices:
+            if vid not in ANDROID_VIDS or (vid, pid) in seen:
+                continue
+            seen.add((vid, pid))
+            other = None
+            try:
+                other = PhoneBridge(self.lib, vid, pid)
+                if other.ep_in and other.ep_out:
+                    candidates.append((vid, pid))
+            except Exception:
+                continue
+            finally:
+                if other is not None:
+                    try:
+                        other.close()
+                    except Exception:
+                        pass
+        return candidates
+
+    def _attempt_reconnect(self):
+        """Reopen the device after re-enumeration.
+
+        Returns (ok, error_message, ambiguous). An unpinned device may follow a
+        changed VID/PID only when exactly one known Android MTP device is found.
+        """
+        self._close_device()
+        original_vid, original_pid = self.vid, self.pid
+        try:
+            self._open_device(original_vid, original_pid)
+            return True, None, False
+        except Exception as exc:
+            same_error = str(exc)
+        if getattr(self, "pinned", False):
+            return (
+                False,
+                f"could not reopen pinned device "
+                f"{original_vid:04x}:{original_pid:04x}: {same_error}",
+                False,
+            )
+        try:
+            candidates = self._find_android_mtp_candidates()
+        except Exception as exc:
+            return False, f"could not scan for Android MTP devices: {exc}", False
+        if len(candidates) == 1:
+            vid, pid = candidates[0]
+            try:
+                self._open_device(vid, pid)
+                return True, None, False
+            except Exception as exc:
+                return (
+                    False,
+                    f"could not open detected Android MTP device "
+                    f"{vid:04x}:{pid:04x}: {exc}",
+                    False,
+                )
+        if len(candidates) > 1:
+            listing = ", ".join(f"{vid:04x}:{pid:04x}" for vid, pid in candidates)
+            return (
+                False,
+                f"multiple Android devices with MTP endpoints found ({listing}); "
+                "refusing to guess — reconnect it or pass explicit --vid/--pid",
+                True,
+            )
+        return (
+            False,
+            f"could not reopen {original_vid:04x}:{original_pid:04x} "
+            f"({same_error}); no known Android device with MTP endpoints was found",
+            False,
+        )
+
+    def _set_wait_result(self, status, message, storages=None):
+        self.last_wait_status = status
+        self.last_wait_message = message
+        self.last_wait_storages = storages
+        return status
+
+    def wait_for_unlock(self, timeout=DEFAULT_WAIT_TIMEOUT):
+        """Poll MTP until storage is exposed; returns confirmed, timeout, or error.
+
+        A timeout is only "unconfirmed": locked screens, wrong credentials,
+        Charging-only USB mode, and OEM USB restrictions can all prevent MTP.
+        """
+        timeout = float(timeout)
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("Wait timeout must be a finite positive number of seconds")
+        deadline = time.monotonic() + timeout
+        last_error = None
+        while True:
+            if not getattr(self, "_handle_open", False):
+                ok, err, ambiguous = self._attempt_reconnect()
+                if ok:
+                    last_error = None
+                else:
+                    last_error = err
+                    if ambiguous:
+                        return self._set_wait_result(
+                            "error",
+                            f"Unlock unconfirmed: USB/device error: {err}",
+                        )
+            storages = None
+            if getattr(self, "_handle_open", False):
+                try:
+                    storages = self._probe_mtp_storage_strict()
+                except MtpTransportError as exc:
+                    if exc.code == LIBUSB_ERROR_TIMEOUT:
+                        # Normal while locked or Charging-only; keep polling.
+                        last_error = None
+                        storages = None
+                    else:
+                        ok, err, ambiguous = self._attempt_reconnect()
+                        if ok:
+                            last_error = None
+                            try:
+                                storages = self._probe_mtp_storage_strict()
+                            except MtpTransportError as retry_exc:
+                                if retry_exc.code == LIBUSB_ERROR_TIMEOUT:
+                                    last_error = None
+                                else:
+                                    last_error = str(retry_exc)
+                                    self._close_device()
+                            except Exception as retry_exc:
+                                return self._set_wait_result(
+                                    "error",
+                                    f"Unlock unconfirmed: MTP probe error: {retry_exc}",
+                                )
+                        else:
+                            last_error = err
+                            if ambiguous:
+                                return self._set_wait_result(
+                                    "error",
+                                    f"Unlock unconfirmed: USB/device error: {err}",
+                                )
+                except Exception as exc:
+                    return self._set_wait_result(
+                        "error",
+                        f"Unlock unconfirmed: MTP probe error: {exc}",
+                    )
+                else:
+                    last_error = None
+            if storages:
+                return self._set_wait_result(
+                    "confirmed",
+                    f"Unlock confirmed: MTP storage is exposed ({len(storages)} storage(s)).",
+                    list(storages),
+                )
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            time.sleep(min(MTP_WAIT_POLL_INTERVAL, deadline - now))
+        if last_error is not None:
+            return self._set_wait_result(
+                "error",
+                f"Unlock unconfirmed: USB/device error: {last_error}",
+            )
+        return self._set_wait_result(
+            "timeout",
+            f"Unlock unconfirmed: no MTP storage appeared within {timeout:g} s. "
+            "This does not prove the credential was wrong: the phone may still be "
+            "locked, the screen may be asleep, or USB may be in Charging only mode "
+            "or blocked by the device/OEM.",
+        )
+
     def pull_handle(self, handle, out_path):
         name = self._get_object_filename(handle)
         code, img_bytes = self.mtp_cmd(0x1009, (handle,))
@@ -1237,6 +1525,20 @@ def main():
         help=(
             "Override wait after swipe-up for the lock bouncer in milliseconds "
             "(default: 900 unlock, 1500 pattern)"
+        ),
+    )
+    parser.add_argument(
+        "--wait",
+        action="store_true",
+        help="Poll MTP after unlock/pattern to confirm storage is exposed",
+    )
+    parser.add_argument(
+        "--wait-timeout",
+        type=float,
+        default=DEFAULT_WAIT_TIMEOUT,
+        help=(
+            "Seconds to poll MTP for unlock confirmation with --wait "
+            f"(default: {DEFAULT_WAIT_TIMEOUT:g})"
         ),
     )
     parser.add_argument(
@@ -1322,6 +1624,8 @@ def main():
         if not math.isfinite(ns.bouncer_delay_ms) or ns.bouncer_delay_ms < 0:
             parser.error("--bouncer-delay-ms must be a finite non-negative number")
         bouncer_delay_override = ns.bouncer_delay_ms / 1000.0
+    if not math.isfinite(ns.wait_timeout) or ns.wait_timeout <= 0:
+        parser.error("--wait-timeout must be a finite positive number of seconds")
 
     if using_default_pattern_grid:
         default_grid_text = ",".join(f"{v:g}" for v in DEFAULT_PATTERN_GRID_BOUNDS)
@@ -1361,9 +1665,18 @@ def main():
         subprocess.run(["adb", "devices", "-l"], check=False)
         return
 
-    vid, pid = (ns.vid, ns.pid) if (ns.vid and ns.pid) else auto_detect_device(lib)
-    bridge = PhoneBridge(lib, vid, pid)
+    explicit_device = bool(ns.vid and ns.pid)
+    vid, pid = (ns.vid, ns.pid) if explicit_device else auto_detect_device(lib)
+    bridge = (
+        PhoneBridge(lib, vid, pid, pinned=True)
+        if explicit_device
+        else PhoneBridge(lib, vid, pid)
+    )
     try:
+        if ns.wait and ns.command in ("unlock", "pattern"):
+            if bridge.probe_mtp_storage():
+                print("Phone already unlocked (MTP storage exposed); skipped unlock input.")
+                return
         if ns.command == "wake":
             bridge.send_wake()
             print("Wake key sent.")
@@ -1396,6 +1709,12 @@ def main():
                     unlock_kwargs["bouncer_delay"] = bouncer_delay_override
                 bridge.unlock(unlock_password, **unlock_kwargs)
                 print("Touch unlock sequence sent.")
+            if ns.wait:
+                wait_status = bridge.wait_for_unlock(ns.wait_timeout)
+                print(
+                    bridge.last_wait_message,
+                    file=sys.stderr if wait_status == "error" else sys.stdout,
+                )
         elif ns.command == "pattern":
             pattern_kwargs = {}
             if bouncer_delay_override is not None:
@@ -1403,6 +1722,12 @@ def main():
             bridge.draw_pattern(pattern_value, pattern_grid, **pattern_kwargs)
             grid_text = ",".join(f"{v:g}" for v in pattern_grid)
             print(f"Pattern sequence sent (grid: {grid_text}).")
+            if ns.wait:
+                wait_status = bridge.wait_for_unlock(ns.wait_timeout)
+                print(
+                    bridge.last_wait_message,
+                    file=sys.stderr if wait_status == "error" else sys.stdout,
+                )
         elif ns.command == "aim":
             step = int(ns.args[0]) if ns.args else 25
             bridge.run_aim_mode(step=step)
