@@ -46,7 +46,7 @@ Normally, recovering a dead-screen Android phone without USB Debugging is a catc
 Before trying this, keep a few real-world Android security limits in mind:
 
 - **Before First Unlock (BFU) after a reboot varies by brand:** Some manufacturers (notably **Samsung One UI** and newer **Google Pixels**) block USB accessories/data after a reboot until the phone is unlocked once. On those devices, this method only works if the phone is **still powered on / already unlocked once (AFU)**. Many other devices (e.g. Nothing/CMF, Poco, Xiaomi, MediaTek phones) still allow USB HID keyboards.
-- **PIN / Password vs. Pattern lock:** `phone_bridge.py unlock` uses a virtual keyboard, so it works automatically for **PINs and text passwords**. For 3×3 **pattern locks**, use the interactive AOA HID mouse mode (`python phone_bridge.py aim` — inspired by `u/InsaneNutter`, live-tested on a real phone!) or a working **fingerprint sensor** (if AFU).
+- **PIN / Password vs. Pattern lock:** `phone_bridge.py unlock` wakes the screen, uses an **absolute touchscreen swipe-up** to reveal the lock prompt, then types your **PIN or text password** with a virtual USB keyboard (all printable US-ASCII characters, including uppercase and symbols like `@ _ ! ~ { }`). For 3×3 **pattern locks**, use the interactive AOA HID mouse mode (`python phone_bridge.py aim` — inspired by `u/InsaneNutter`, live-tested on a real phone!) or a working **fingerprint sensor** (if AFU).
 - **No screenshots while locked (`FLAG_SECURE` + locked MTP):** Android blocks both `PrintScreen` (`FLAG_SECURE`) and MTP storage while the phone is locked (including on the PIN/password/pattern screen). That means no script or AI can see the lock screen or pattern grid *before* unlocking — live screenshots start working once the phone is unlocked and exposing MTP.
 - **MTP storage required for live screenshots:** The `PrintScreen` + raw MTP screenshot pull (`latest.png`) requires the phone to be in **File transfer (MTP)** mode once unlocked. If your phone defaults to **Charging only** (MTP times out with `-7`), you can still send AOA HID keyboard/mouse input, but you won't get live screenshots until USB mode is switched to File transfer.
 - **Other secure screens (`FLAG_SECURE`):** Banking apps, password prompts, and hidden-app unlock dialogs also block `PrintScreen` — this is standard Android security.
@@ -95,11 +95,16 @@ Look for the line marked `<-- likely Android` (e.g. `VID=0x0E8D PID=0x2008`). `p
 
 ### Step 2: Unlock your phone
 
-**For PIN or Password:**
+**For PIN or Password (default touchscreen unlock):**
 ```bash
 python phone_bridge.py unlock YOUR_PASSWORD_OR_PIN
 ```
-> **Why this works reliably:** It sends `Space` → `Space` → `Backspace × 12` (clears any accidental leading space if the screen was already awake) → types your password → `Enter`.
+> **How it works:** Registers virtual System Wake + absolute touchscreen + keyboard HIDs in one session → sends System Wake → swipes up (`0.5, 0.82 → 0.5, 0.22`) → waits for the lock-screen prompt → types your PIN/password → presses `Enter`.
+>
+> - Password/PIN typing supports **all printable US-ASCII characters** on a **US-QWERTY** layout, including uppercase and symbols such as `@ _ ! ~ { } [ ] ? + =`.
+> - Add `--no-enter` if your phone auto-confirms the PIN and you don't want a final `Enter` keypress.
+> - Add `--legacy` to use the old keyboard-only `Space` → `Space` → `Backspace × 12` → type → `Enter` sequence (on the test phone this works when the lock screen is already awake; prefer the default touchscreen flow from a screen-off phone).
+> - The lock screen is still `FLAG_SECURE` and cannot be screenshotted before unlock — this command types your existing credential; it does not bypass the lock screen.
 
 **For Pattern Lock (3×3 grid) — Interactive AOA Mouse Mode** *(inspired by `u/InsaneNutter`)*:
 ```bash
@@ -178,7 +183,10 @@ adb pull -a /storage/emulated/0/Pictures/Screenshots ./backup/Screenshots
 | Command | Description |
 |---|---|
 | `python phone_bridge.py list` | List connected USB devices (`VID:PID`) and show detected `libusb` path |
-| `python phone_bridge.py unlock <pw>` | Wake screen, clear leading spaces, type password/PIN, press Enter |
+| `python phone_bridge.py wake` | Send only the AOA HID System Wake key (wakes screen without toggling power or typing) |
+| `python phone_bridge.py tap <x> <y>` | Tap a normalized screen coordinate (`0..1`) with the absolute touchscreen |
+| `python phone_bridge.py swipe <x0> <y0> <x1> <y1> [ms]` | Drag between normalized screen coordinates with the absolute touchscreen (default 280 ms) |
+| `python phone_bridge.py unlock <pw>` | Default unlock: System Wake → touchscreen swipe-up → type PIN/password → Enter (`--no-enter`, `--legacy`) |
 | `python phone_bridge.py aim [step]` | Interactive AOA HID mouse mode (`wasd`/`qezc`/`space`) for pattern locks |
 | `python phone_bridge.py snap` | Press `PrintScreen` over AOA HID and pull the new screenshot to `latest.png` |
 | `python phone_bridge.py do <tokens...>` | Send keys/text, press `PrintScreen`, and pull `latest.png` |
@@ -189,7 +197,7 @@ adb pull -a /storage/emulated/0/Pictures/Screenshots ./backup/Screenshots
 - Single keys: `enter`, `esc`, `tab`, `space`, `backspace`, `up`, `down`, `left`, `right`, `home`, `end`, `pgup`, `pgdn`, `prtsc`
 - Combos: `meta+i` (Settings), `meta+enter` (Home), `shift+tab`, `ctrl+a`
 - Repeats: `down*25`, `tab*4`, `enter*8`, `backspace*12`
-- Typing text: `text:hello`
+- Typing text: `text:hello`, `text:Ab1!@_~{}` (all printable US-ASCII characters on US-QWERTY; unsupported characters raise an error)
 - Pauses: `sleep:1.0`
 
 ---

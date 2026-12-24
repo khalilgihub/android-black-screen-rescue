@@ -1,4 +1,4 @@
-"""Unit tests for AOA HID session cleanup, System Wake, and touch primitives."""
+"""Unit tests for AOA HID session cleanup, System Wake, touch primitives, and unlock."""
 
 import io
 import sys
@@ -239,6 +239,93 @@ class SendKeysRegressionTests(unittest.TestCase):
                 (pb.ACCESSORY_SEND_HID_EVENT, pb.HID_ID_KEYBOARD, 0, bytes(8)),
                 (pb.ACCESSORY_UNREGISTER_HID, pb.HID_ID_KEYBOARD, 0, b""),
             ],
+        )
+
+
+class TextCharMapTests(unittest.TestCase):
+    def test_printable_ascii_map_is_complete_and_us_qwerty(self):
+        self.assertEqual(
+            set(pb.TEXT_CHAR_MAP),
+            {chr(i) for i in range(0x20, 0x7F)},
+        )
+        expected = {
+            "a": (0x04, 0),
+            "A": (0x04, pb.MOD_SHIFT),
+            "1": (0x1E, 0),
+            "!": (0x1E, pb.MOD_SHIFT),
+            "0": (0x27, 0),
+            "@": (0x1F, pb.MOD_SHIFT),
+            "_": (0x2D, pb.MOD_SHIFT),
+            "~": (0x35, pb.MOD_SHIFT),
+            "{": (0x2F, pb.MOD_SHIFT),
+            "}": (0x30, pb.MOD_SHIFT),
+            "|": (0x31, pb.MOD_SHIFT),
+            ":": (0x33, pb.MOD_SHIFT),
+            '"': (0x34, pb.MOD_SHIFT),
+            "<": (0x36, pb.MOD_SHIFT),
+            ">": (0x37, pb.MOD_SHIFT),
+            "?": (0x38, pb.MOD_SHIFT),
+            " ": (0x2C, 0),
+            "[": (0x2F, 0),
+            "\\": (0x31, 0),
+            "`": (0x35, 0),
+        }
+        for ch, expected_key in expected.items():
+            with self.subTest(ch=ch):
+                self.assertEqual(pb.lookup_text_char(ch), expected_key)
+                self.assertEqual(pb.TEXT_CHAR_MAP[ch], expected_key)
+
+    def test_lookup_text_char_rejects_unsupported_characters_clearly(self):
+        for bad in ("é", "\n", "\t", "", "ab"):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, "Unsupported character"):
+                    pb.lookup_text_char(bad)
+
+    def test_send_keys_text_types_uppercase_and_symbols(self):
+        ctrl = RecordingCtrl()
+        bridge = make_bridge(ctrl)
+        text = "@_!~{}A"
+
+        with mock.patch.object(pb.time, "sleep"):
+            bridge.send_keys([f"text:{text}"])
+
+        expected_sends = []
+        for ch in text:
+            usage, mod = pb.lookup_text_char(ch)
+            expected_sends.append(bytes([mod, 0, usage, 0, 0, 0, 0, 0]))
+            expected_sends.append(bytes(8))
+        expected_sends.append(bytes(8))  # neutral report on close
+        sends = [
+            call[3] for call in ctrl.calls if call[0] == pb.ACCESSORY_SEND_HID_EVENT
+        ]
+        self.assertEqual(sends, expected_sends)
+        self.assertEqual(
+            ctrl.calls[-1],
+            (pb.ACCESSORY_UNREGISTER_HID, pb.HID_ID_KEYBOARD, 0, b""),
+        )
+
+    def test_send_keys_rejects_unsupported_text_char_before_partial_text_cleanup(self):
+        ctrl = RecordingCtrl()
+        bridge = make_bridge(ctrl)
+
+        with mock.patch.object(pb.time, "sleep"):
+            with self.assertRaisesRegex(ValueError, "Unsupported character"):
+                bridge.send_keys(["space", "text:Aé"])
+
+        sends = [
+            call[3] for call in ctrl.calls if call[0] == pb.ACCESSORY_SEND_HID_EVENT
+        ]
+        self.assertEqual(
+            sends,
+            [
+                bytes([0, 0, pb.KEY_MAP["space"], 0, 0, 0, 0, 0]),
+                bytes(8),
+                bytes(8),  # neutral report on close
+            ],
+        )
+        self.assertEqual(
+            ctrl.calls[-1],
+            (pb.ACCESSORY_UNREGISTER_HID, pb.HID_ID_KEYBOARD, 0, b""),
         )
 
 
@@ -491,6 +578,203 @@ class TouchSwipeTests(unittest.TestCase):
         self.assertEqual(ctrl.calls, [])
 
 
+class UnlockTests(unittest.TestCase):
+    def _registration_calls(self):
+        calls = []
+        for hid_id, desc in (
+            (pb.HID_ID_KEYBOARD, pb.KEYBOARD_REPORT_DESC),
+            (pb.HID_ID_TOUCHSCREEN, pb.TOUCHSCREEN_REPORT_DESC),
+            (pb.HID_ID_SYSTEM_CONTROL, pb.SYSTEM_REPORT_DESC),
+        ):
+            calls.extend([
+                (pb.ACCESSORY_UNREGISTER_HID, hid_id, 0, b""),
+                (pb.ACCESSORY_REGISTER_HID, hid_id, len(desc), b""),
+                (pb.ACCESSORY_SET_HID_REPORT_DESC, hid_id, 0, desc),
+            ])
+        return calls
+
+    def test_unlock_full_sequence_order_and_cleanup(self):
+        ctrl = RecordingCtrl()
+        bridge = make_bridge(ctrl)
+        credential = "Ab1!@_{}~"
+
+        with mock.patch.object(pb.time, "sleep") as sleep:
+            bridge.unlock(credential)
+
+        points = pb.interpolate_line(
+            *pb.UNLOCK_SWIPE_BOUNDS,
+            steps=pb.TOUCH_SWIPE_STEPS,
+            duration_ms=pb.TOUCH_SWIPE_DURATION_MS,
+        )
+        expected_calls = self._registration_calls()
+        expected_calls.extend([
+            (pb.ACCESSORY_SEND_HID_EVENT, pb.HID_ID_SYSTEM_CONTROL, 0, b"\x01"),
+            (pb.ACCESSORY_SEND_HID_EVENT, pb.HID_ID_SYSTEM_CONTROL, 0, b"\x00"),
+            (
+                pb.ACCESSORY_SEND_HID_EVENT,
+                pb.HID_ID_TOUCHSCREEN,
+                0,
+                pb.build_touch_report(True, *points[0][:2]),
+            ),
+        ])
+        for x, y, _ in points[1:]:
+            expected_calls.append((
+                pb.ACCESSORY_SEND_HID_EVENT,
+                pb.HID_ID_TOUCHSCREEN,
+                0,
+                pb.build_touch_report(True, x, y),
+            ))
+        expected_calls.append((
+            pb.ACCESSORY_SEND_HID_EVENT,
+            pb.HID_ID_TOUCHSCREEN,
+            0,
+            pb.build_touch_report(False, *points[-1][:2]),
+        ))
+        for ch in credential:
+            usage, mod = pb.lookup_text_char(ch)
+            expected_calls.append((
+                pb.ACCESSORY_SEND_HID_EVENT,
+                pb.HID_ID_KEYBOARD,
+                0,
+                bytes([mod, 0, usage, 0, 0, 0, 0, 0]),
+            ))
+            expected_calls.append((
+                pb.ACCESSORY_SEND_HID_EVENT,
+                pb.HID_ID_KEYBOARD,
+                0,
+                bytes(8),
+            ))
+        expected_calls.extend([
+            (
+                pb.ACCESSORY_SEND_HID_EVENT,
+                pb.HID_ID_KEYBOARD,
+                0,
+                bytes([0, 0, pb.KEY_MAP["enter"], 0, 0, 0, 0, 0]),
+            ),
+            (pb.ACCESSORY_SEND_HID_EVENT, pb.HID_ID_KEYBOARD, 0, bytes(8)),
+            (pb.ACCESSORY_SEND_HID_EVENT, pb.HID_ID_KEYBOARD, 0, bytes(8)),
+            (pb.ACCESSORY_UNREGISTER_HID, pb.HID_ID_KEYBOARD, 0, b""),
+            (pb.ACCESSORY_SEND_HID_EVENT, pb.HID_ID_TOUCHSCREEN, 0, bytes(7)),
+            (pb.ACCESSORY_UNREGISTER_HID, pb.HID_ID_TOUCHSCREEN, 0, b""),
+            (pb.ACCESSORY_SEND_HID_EVENT, pb.HID_ID_SYSTEM_CONTROL, 0, bytes(1)),
+            (pb.ACCESSORY_UNREGISTER_HID, pb.HID_ID_SYSTEM_CONTROL, 0, b""),
+        ])
+        self.assertEqual(ctrl.calls, expected_calls)
+
+        sleeps = sleep.call_args_list
+        self.assertEqual(sleeps[0], mock.call(pb.HID_STARTUP_DELAY))
+        self.assertEqual(sleeps[1], mock.call(pb.WAKE_PRESS_DELAY))
+        self.assertEqual(sleeps[2], mock.call(pb.UNLOCK_WAKE_DELAY))
+        self.assertEqual(sleeps[3], mock.call(pb.TOUCH_SETTLE_DELAY))
+        move_delay = pb.TOUCH_SWIPE_DURATION_MS / 1000.0 / pb.TOUCH_SWIPE_STEPS
+        for sleep_call in sleeps[4:16]:
+            self.assertAlmostEqual(sleep_call.args[0], move_delay)
+        self.assertEqual(sleeps[16], mock.call(pb.UNLOCK_BOUNCER_DELAY))
+        char_sleeps = sleeps[17:35]
+        self.assertEqual(len(char_sleeps), len(credential) * 2)
+        for i in range(0, len(char_sleeps), 2):
+            self.assertEqual(char_sleeps[i], mock.call(pb.KEY_PRESS_DELAY))
+            self.assertEqual(char_sleeps[i + 1], mock.call(pb.TEXT_KEY_DELAY))
+        self.assertEqual(sleeps[35], mock.call(pb.UNLOCK_TYPE_SETTLE_DELAY))
+        self.assertEqual(sleeps[36], mock.call(pb.KEY_PRESS_DELAY))
+
+    def test_unlock_no_enter_skips_enter_key(self):
+        ctrl = RecordingCtrl()
+        bridge = make_bridge(ctrl)
+
+        with mock.patch.object(pb.time, "sleep"):
+            bridge.unlock("12", enter=False)
+
+        sends = [
+            call[3] for call in ctrl.calls if call[0] == pb.ACCESSORY_SEND_HID_EVENT
+        ]
+        self.assertNotIn(
+            bytes([0, 0, pb.KEY_MAP["enter"], 0, 0, 0, 0, 0]),
+            sends,
+        )
+        self.assertEqual(
+            ctrl.calls[-6:],
+            [
+                (pb.ACCESSORY_SEND_HID_EVENT, pb.HID_ID_KEYBOARD, 0, bytes(8)),
+                (pb.ACCESSORY_UNREGISTER_HID, pb.HID_ID_KEYBOARD, 0, b""),
+                (pb.ACCESSORY_SEND_HID_EVENT, pb.HID_ID_TOUCHSCREEN, 0, bytes(7)),
+                (pb.ACCESSORY_UNREGISTER_HID, pb.HID_ID_TOUCHSCREEN, 0, b""),
+                (pb.ACCESSORY_SEND_HID_EVENT, pb.HID_ID_SYSTEM_CONTROL, 0, bytes(1)),
+                (pb.ACCESSORY_UNREGISTER_HID, pb.HID_ID_SYSTEM_CONTROL, 0, b""),
+            ],
+        )
+
+    def test_unlock_rejects_empty_or_unsupported_credential_before_hid_registration(self):
+        for credential in ("", "oké"):
+            with self.subTest(credential=credential):
+                ctrl = RecordingCtrl()
+                bridge = make_bridge(ctrl)
+                with self.assertRaises(ValueError):
+                    bridge.unlock(credential)
+                self.assertEqual(ctrl.calls, [])
+
+    def test_unlock_cleans_up_all_hids_if_typing_fails(self):
+        failed_press = bytes([0, 0, pb.KEY_MAP["b"], 0, 0, 0, 0, 0])
+        ctrl = RecordingCtrl(
+            fail_when=lambda call: (
+                call[0] == pb.ACCESSORY_SEND_HID_EVENT
+                and call[1] == pb.HID_ID_KEYBOARD
+                and call[3] == failed_press
+            )
+        )
+        bridge = make_bridge(ctrl)
+
+        with mock.patch.object(pb.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "simulated"):
+                bridge.unlock("Ab")
+
+        self.assertEqual(
+            ctrl.calls[-6:],
+            [
+                (pb.ACCESSORY_SEND_HID_EVENT, pb.HID_ID_KEYBOARD, 0, bytes(8)),
+                (pb.ACCESSORY_UNREGISTER_HID, pb.HID_ID_KEYBOARD, 0, b""),
+                (pb.ACCESSORY_SEND_HID_EVENT, pb.HID_ID_TOUCHSCREEN, 0, bytes(7)),
+                (pb.ACCESSORY_UNREGISTER_HID, pb.HID_ID_TOUCHSCREEN, 0, b""),
+                (pb.ACCESSORY_SEND_HID_EVENT, pb.HID_ID_SYSTEM_CONTROL, 0, bytes(1)),
+                (pb.ACCESSORY_UNREGISTER_HID, pb.HID_ID_SYSTEM_CONTROL, 0, b""),
+            ],
+        )
+
+    def test_unlock_explicitly_lifts_touch_if_swipe_fails(self):
+        points = pb.interpolate_line(
+            *pb.UNLOCK_SWIPE_BOUNDS,
+            steps=pb.TOUCH_SWIPE_STEPS,
+            duration_ms=pb.TOUCH_SWIPE_DURATION_MS,
+        )
+        failed_move = pb.build_touch_report(True, *points[2][:2])
+        ctrl = RecordingCtrl(
+            fail_when=lambda call: (
+                call[0] == pb.ACCESSORY_SEND_HID_EVENT
+                and call[1] == pb.HID_ID_TOUCHSCREEN
+                and call[3] == failed_move
+            )
+        )
+        bridge = make_bridge(ctrl)
+
+        with mock.patch.object(pb.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "simulated"):
+                bridge.unlock("1234")
+
+        sends = [
+            call[3] for call in ctrl.calls if call[0] == pb.ACCESSORY_SEND_HID_EVENT
+        ]
+        self.assertIn(pb.build_touch_report(False, *points[1][:2]), sends)
+        unregisters = [
+            call[:2] for call in ctrl.calls if call[0] == pb.ACCESSORY_UNREGISTER_HID
+        ]
+        for hid_id in (
+            pb.HID_ID_KEYBOARD,
+            pb.HID_ID_TOUCHSCREEN,
+            pb.HID_ID_SYSTEM_CONTROL,
+        ):
+            self.assertGreaterEqual(unregisters.count((pb.ACCESSORY_UNREGISTER_HID, hid_id)), 2)
+
+
 class CliTests(unittest.TestCase):
     def _run_main(self, argv, bridge):
         with mock.patch.object(pb, "find_libusb", return_value="fake-libusb") as find, \
@@ -569,14 +853,54 @@ class CliTests(unittest.TestCase):
         bridge.touch_swipe.assert_called_once_with(0.5, 0.82, 0.5, 0.22, 320.0)
         bridge.close.assert_called_once_with()
 
-    def test_unlock_command_still_uses_legacy_sequence(self):
+    def test_unlock_command_uses_touch_sequence_by_default(self):
         bridge = mock.Mock()
-        self._run_main(["phone_bridge.py", "unlock", "1234"], bridge)
+        self._run_main(["phone_bridge.py", "unlock", "Ab1!@_"], bridge)
+
+        bridge.unlock.assert_called_once_with("Ab1!@_", enter=True)
+        bridge.send_keys.assert_not_called()
+        bridge.close.assert_called_once_with()
+
+    def test_unlock_command_supports_no_enter(self):
+        bridge = mock.Mock()
+        self._run_main(["phone_bridge.py", "unlock", "1234", "--no-enter"], bridge)
+
+        bridge.unlock.assert_called_once_with("1234", enter=False)
+        bridge.send_keys.assert_not_called()
+        bridge.close.assert_called_once_with()
+
+    def test_unlock_command_legacy_sequence(self):
+        bridge = mock.Mock()
+        self._run_main(["phone_bridge.py", "unlock", "1234", "--legacy"], bridge)
 
         bridge.send_keys.assert_called_once_with(
             ["space", "sleep:0.8", "space", "sleep:0.8", "backspace*12", "text:1234", "enter"]
         )
+        bridge.unlock.assert_not_called()
         bridge.close.assert_called_once_with()
+
+    def test_unlock_command_legacy_no_enter(self):
+        bridge = mock.Mock()
+        self._run_main(
+            ["phone_bridge.py", "unlock", "--legacy", "--no-enter", "1234"],
+            bridge,
+        )
+
+        bridge.send_keys.assert_called_once_with(
+            ["space", "sleep:0.8", "space", "sleep:0.8", "backspace*12", "text:1234"]
+        )
+        bridge.unlock.assert_not_called()
+        bridge.close.assert_called_once_with()
+
+    def test_unlock_command_rejects_invalid_arguments(self):
+        for argv in (
+            ["phone_bridge.py", "unlock"],
+            ["phone_bridge.py", "unlock", "1234", "extra"],
+            ["phone_bridge.py", "unlock", ""],
+            ["phone_bridge.py", "unlock", "badé"],
+        ):
+            with self.subTest(argv=argv):
+                self._run_main_error(argv)
 
 
 if __name__ == "__main__":

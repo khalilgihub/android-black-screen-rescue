@@ -19,6 +19,8 @@ Usage:
   python phone_bridge.py tap 0.5 0.5
   python phone_bridge.py swipe 0.5 0.82 0.5 0.22 280
   python phone_bridge.py unlock <password>
+  python phone_bridge.py unlock <password> --no-enter
+  python phone_bridge.py unlock <password> --legacy
   python phone_bridge.py aim
   python phone_bridge.py snap
   python phone_bridge.py do meta+i sleep:1.0 tab enter
@@ -53,6 +55,11 @@ HID_ID_MOUSE = 4
 
 HID_STARTUP_DELAY = 1.2  # seconds to wait after registering HIDs (verified live)
 WAKE_PRESS_DELAY = 0.05  # seconds to hold System Wake before releasing it
+KEY_PRESS_DELAY = 0.05  # seconds to hold a key before releasing it
+TEXT_KEY_DELAY = 0.08  # seconds between characters while typing text
+UNLOCK_WAKE_DELAY = 0.5  # seconds after System Wake before swiping up
+UNLOCK_BOUNCER_DELAY = 0.9  # seconds after swipe-up for the lock bouncer
+UNLOCK_TYPE_SETTLE_DELAY = 0.15  # seconds between finishing text and Enter
 
 # Absolute touchscreen report constants (normalized 0..1 -> 0..32767)
 TOUCH_RAW_MAX = 32767
@@ -64,6 +71,9 @@ TOUCH_TAP_HOLD_DELAY = 0.05
 TOUCH_SETTLE_DELAY = 0.04
 TOUCH_SWIPE_DURATION_MS = 280
 TOUCH_SWIPE_STEPS = 12
+
+# Default portrait unlock swipe-up (normalized screen coordinates)
+UNLOCK_SWIPE_BOUNDS = (0.50, 0.82, 0.50, 0.22)
 
 # Standard USB Boot Keyboard HID Report Descriptor (8-byte report)
 KEYBOARD_REPORT_DESC = bytes([
@@ -238,6 +248,23 @@ def interpolate_line(x0, y0, x1, y1, steps, duration_ms):
     ]
 
 
+def prepare_touch_swipe(
+    x0,
+    y0,
+    x1,
+    y1,
+    duration_ms=TOUCH_SWIPE_DURATION_MS,
+    steps=TOUCH_SWIPE_STEPS,
+):
+    """Pre-validate a swipe and return its points, down report, and final up report."""
+    points = interpolate_line(x0, y0, x1, y1, steps, duration_ms)
+    first_x, first_y, _ = points[0]
+    last_x, last_y, _ = points[-1]
+    down_report = build_touch_report(True, first_x, first_y)
+    final_up_report = build_touch_report(False, last_x, last_y)
+    return points, down_report, final_up_report
+
+
 MOD_CTRL = 0x01
 MOD_SHIFT = 0x02
 MOD_ALT = 0x04
@@ -274,6 +301,62 @@ KEY_MAP["-"] = 0x2D
 KEY_MAP["="] = 0x2E
 KEY_MAP["."] = 0x37
 KEY_MAP["/"] = 0x38
+
+# US-QWERTY printable ASCII map: character -> (HID usage, modifier).
+TEXT_CHAR_MAP = {}
+for _i, _ch in enumerate("abcdefghijklmnopqrstuvwxyz"):
+    TEXT_CHAR_MAP[_ch] = (0x04 + _i, 0)
+    TEXT_CHAR_MAP[_ch.upper()] = (0x04 + _i, MOD_SHIFT)
+for _i, _ch in enumerate("123456789"):
+    TEXT_CHAR_MAP[_ch] = (0x1E + _i, 0)
+TEXT_CHAR_MAP["0"] = (0x27, 0)
+for _ch, _digit in zip("!@#$%^&*()", "1234567890"):
+    TEXT_CHAR_MAP[_ch] = (TEXT_CHAR_MAP[_digit][0], MOD_SHIFT)
+for _ch, _usage in {
+    " ": 0x2C,
+    "-": 0x2D,
+    "=": 0x2E,
+    "[": 0x2F,
+    "]": 0x30,
+    "\\": 0x31,
+    ";": 0x33,
+    "'": 0x34,
+    "`": 0x35,
+    ",": 0x36,
+    ".": 0x37,
+    "/": 0x38,
+}.items():
+    TEXT_CHAR_MAP[_ch] = (_usage, 0)
+for _ch, _base in {
+    "_": "-",
+    "+": "=",
+    "{": "[",
+    "}": "]",
+    "|": "\\",
+    ":": ";",
+    '"': "'",
+    "~": "`",
+    "<": ",",
+    ">": ".",
+    "?": "/",
+}.items():
+    TEXT_CHAR_MAP[_ch] = (TEXT_CHAR_MAP[_base][0], MOD_SHIFT)
+
+
+def lookup_text_char(ch):
+    """Return (HID usage, modifier) for one printable US-ASCII character."""
+    if not isinstance(ch, str) or len(ch) != 1 or ch not in TEXT_CHAR_MAP:
+        raise ValueError(
+            f"Unsupported character {ascii(ch)}: only printable US-ASCII characters "
+            "on a US-QWERTY keyboard layout are supported"
+        )
+    return TEXT_CHAR_MAP[ch]
+
+
+def validate_text(text):
+    """Validate that every character in text can be typed as printable US-ASCII."""
+    for ch in text:
+        lookup_text_char(ch)
 
 # Known Android USB Vendor IDs for auto-detection fallback
 ANDROID_VIDS = {
@@ -553,30 +636,37 @@ class PhoneBridge:
             raise RuntimeError(f"AOA control_transfer req={req} failed: {r}")
         return r
 
+    @staticmethod
+    def _keyboard_report(key_code, mod=0):
+        return bytes([mod, 0, key_code, 0, 0, 0, 0, 0])
+
+    def _tap_key_code(self, hid, key_code, mod=0, delay=0.15):
+        hid.send(HID_ID_KEYBOARD, self._keyboard_report(key_code, mod))
+        time.sleep(KEY_PRESS_DELAY)
+        hid.send(HID_ID_KEYBOARD, bytes(8))
+        time.sleep(delay)
+
+    def _type_text_in_session(self, hid, text, delay=TEXT_KEY_DELAY):
+        # Validate the whole string before sending any key to avoid partial input.
+        chars = [lookup_text_char(ch) for ch in text]
+        for key_code, mod in chars:
+            self._tap_key_code(hid, key_code, mod=mod, delay=delay)
+
     def send_keys(self, tokens):
         with HidSession(self._ctrl) as hid:
             hid.register(HID_ID_KEYBOARD, KEYBOARD_REPORT_DESC)
             hid.wait_ready()
 
-            def report(mod, key):
-                hid.send(HID_ID_KEYBOARD, bytes([mod, 0, key, 0, 0, 0, 0, 0]))
-
             def tap(key_name, mod=0, delay=0.15):
-                code = KEY_MAP[key_name.lower()]
-                report(mod, code)
-                time.sleep(0.05)
-                report(0, 0)
-                time.sleep(delay)
+                self._tap_key_code(
+                    hid, KEY_MAP[key_name.lower()], mod=mod, delay=delay
+                )
 
             for tok in tokens:
                 if tok.startswith("sleep:"):
                     time.sleep(float(tok.split(":", 1)[1]))
                 elif tok.startswith("text:"):
-                    for ch in tok.split(":", 1)[1]:
-                        if ch.isupper():
-                            tap(ch.lower(), mod=MOD_SHIFT, delay=0.08)
-                        else:
-                            tap(ch, delay=0.08)
+                    self._type_text_in_session(hid, tok.split(":", 1)[1])
                 elif "+" in tok:
                     parts = tok.lower().split("+")
                     mod = 0
@@ -597,14 +687,17 @@ class PhoneBridge:
                 else:
                     tap(tok, delay=0.35)
 
+    def _send_wake_in_session(self, hid):
+        hid.send(HID_ID_SYSTEM_CONTROL, build_wake_report(True))
+        time.sleep(WAKE_PRESS_DELAY)
+        hid.send(HID_ID_SYSTEM_CONTROL, build_wake_report(False))
+
     def send_wake(self):
         """Send the System Wake Up HID usage (KEYCODE_WAKEUP) without toggling power."""
         with HidSession(self._ctrl) as hid:
             hid.register(HID_ID_SYSTEM_CONTROL, SYSTEM_REPORT_DESC)
             hid.wait_ready()
-            hid.send(HID_ID_SYSTEM_CONTROL, build_wake_report(True))
-            time.sleep(WAKE_PRESS_DELAY)
-            hid.send(HID_ID_SYSTEM_CONTROL, build_wake_report(False))
+            self._send_wake_in_session(hid)
 
     def touch_tap(self, x, y):
         """Tap normalized screen coordinate (x, y) with an absolute touch report."""
@@ -627,6 +720,30 @@ class PhoneBridge:
                     except Exception:
                         pass
 
+    def _perform_touch_swipe(self, hid, swipe_plan):
+        points, down_report, final_up_report = swipe_plan
+        current_x, current_y = points[0][0], points[0][1]
+        touching = False
+        try:
+            touching = True
+            hid.send(HID_ID_TOUCHSCREEN, down_report)
+            time.sleep(TOUCH_SETTLE_DELAY)
+            for px, py, delay_s in points[1:]:
+                time.sleep(delay_s)
+                hid.send(HID_ID_TOUCHSCREEN, build_touch_report(True, px, py))
+                current_x, current_y = px, py
+            hid.send(HID_ID_TOUCHSCREEN, final_up_report)
+            touching = False
+        finally:
+            if touching:
+                try:
+                    hid.send(
+                        HID_ID_TOUCHSCREEN,
+                        build_touch_report(False, current_x, current_y),
+                    )
+                except Exception:
+                    pass
+
     def touch_swipe(
         self,
         x0,
@@ -637,35 +754,37 @@ class PhoneBridge:
         steps=TOUCH_SWIPE_STEPS,
     ):
         """Drag from (x0, y0) to (x1, y1) with normalized absolute touch reports."""
-        points = interpolate_line(x0, y0, x1, y1, steps, duration_ms)
-        first_x, first_y, _ = points[0]
-        last_x, last_y, _ = points[-1]
-        down_report = build_touch_report(True, first_x, first_y)
-        final_up_report = build_touch_report(False, last_x, last_y)
-        current_x, current_y = first_x, first_y
+        swipe_plan = prepare_touch_swipe(
+            x0, y0, x1, y1, duration_ms=duration_ms, steps=steps
+        )
         with HidSession(self._ctrl) as hid:
             hid.register(HID_ID_TOUCHSCREEN, TOUCHSCREEN_REPORT_DESC)
             hid.wait_ready()
-            touching = False
-            try:
-                touching = True
-                hid.send(HID_ID_TOUCHSCREEN, down_report)
-                time.sleep(TOUCH_SETTLE_DELAY)
-                for px, py, delay_s in points[1:]:
-                    time.sleep(delay_s)
-                    hid.send(HID_ID_TOUCHSCREEN, build_touch_report(True, px, py))
-                    current_x, current_y = px, py
-                hid.send(HID_ID_TOUCHSCREEN, final_up_report)
-                touching = False
-            finally:
-                if touching:
-                    try:
-                        hid.send(
-                            HID_ID_TOUCHSCREEN,
-                            build_touch_report(False, current_x, current_y),
-                        )
-                    except Exception:
-                        pass
+            self._perform_touch_swipe(hid, swipe_plan)
+
+    def unlock(self, credential, enter=True):
+        """Wake, swipe up, type credential, and optionally press Enter in one session."""
+        if not credential:
+            raise ValueError("Credential must not be empty")
+        validate_text(credential)
+        swipe_plan = prepare_touch_swipe(
+            *UNLOCK_SWIPE_BOUNDS,
+            duration_ms=TOUCH_SWIPE_DURATION_MS,
+            steps=TOUCH_SWIPE_STEPS,
+        )
+        with HidSession(self._ctrl) as hid:
+            hid.register(HID_ID_KEYBOARD, KEYBOARD_REPORT_DESC)
+            hid.register(HID_ID_TOUCHSCREEN, TOUCHSCREEN_REPORT_DESC)
+            hid.register(HID_ID_SYSTEM_CONTROL, SYSTEM_REPORT_DESC)
+            hid.wait_ready()
+            self._send_wake_in_session(hid)
+            time.sleep(UNLOCK_WAKE_DELAY)
+            self._perform_touch_swipe(hid, swipe_plan)
+            time.sleep(UNLOCK_BOUNCER_DELAY)
+            self._type_text_in_session(hid, credential)
+            time.sleep(UNLOCK_TYPE_SETTLE_DELAY)
+            if enter:
+                self._tap_key_code(hid, KEY_MAP["enter"])
 
     def run_aim_mode(self, step=25):
         """Interactive AOA HID Mouse + Keyboard mode for pattern unlock (inspired by u/InsaneNutter)."""
@@ -933,6 +1052,16 @@ def main():
     parser.add_argument("--libusb", help="Explicit path to libusb-1.0.dll / .so / .dylib")
     parser.add_argument("--out", default="latest.png", help="Output PNG path (default: latest.png)")
     parser.add_argument(
+        "--legacy",
+        action="store_true",
+        help="Use the legacy Space/Backspace/type unlock sequence",
+    )
+    parser.add_argument(
+        "--no-enter",
+        action="store_true",
+        help="Do not press Enter after typing the unlock credential",
+    )
+    parser.add_argument(
         "command",
         choices=[
             "list", "wake", "tap", "swipe", "unlock", "aim", "snap", "do",
@@ -967,6 +1096,21 @@ def main():
             swipe_args += (float(TOUCH_SWIPE_DURATION_MS),)
         if swipe_args[4] < 0:
             parser.error("swipe duration_ms must be non-negative")
+
+    unlock_password = None
+    if ns.command == "unlock":
+        if len(ns.args) != 1:
+            parser.error(
+                "unlock requires exactly one credential: "
+                "unlock [--legacy] [--no-enter] <password_or_pin>"
+            )
+        unlock_password = ns.args[0]
+        if not unlock_password:
+            parser.error("unlock credential must not be empty")
+        try:
+            validate_text(unlock_password)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     lib_path = find_libusb(ns.libusb)
     lib = load_libusb(lib_path)
@@ -1013,12 +1157,22 @@ def main():
                 f"({swipe_args[2]:g}, {swipe_args[3]:g}) in {swipe_args[4]:g} ms"
             )
         elif ns.command == "unlock":
-            if not ns.args:
-                raise SystemExit("Usage: python phone_bridge.py unlock <password_or_pin>")
-            pw = ns.args[0]
-            # Wake screen -> open prompt -> backspace*12 clears any accidental leading space -> type pw -> enter
-            bridge.send_keys(["space", "sleep:0.8", "space", "sleep:0.8", "backspace*12", f"text:{pw}", "enter"])
-            print("Unlock sequence sent.")
+            if ns.legacy:
+                tokens = [
+                    "space",
+                    "sleep:0.8",
+                    "space",
+                    "sleep:0.8",
+                    "backspace*12",
+                    f"text:{unlock_password}",
+                ]
+                if not ns.no_enter:
+                    tokens.append("enter")
+                bridge.send_keys(tokens)
+                print("Legacy unlock sequence sent.")
+            else:
+                bridge.unlock(unlock_password, enter=not ns.no_enter)
+                print("Touch unlock sequence sent.")
         elif ns.command == "aim":
             step = int(ns.args[0]) if ns.args else 25
             bridge.run_aim_mode(step=step)

@@ -11,6 +11,9 @@ It is plugged into my computer over USB (with WinUSB bound via Zadig on Windows)
 Please use `phone_bridge.py` in this folder to:
 1. Run `python phone_bridge.py list` to verify the phone is detected over USB.
 2. Unlock the phone using `python phone_bridge.py unlock [YOUR_PASSWORD_OR_PIN]`.
+   - This wakes the screen, performs an absolute touchscreen swipe-up, waits for the lock-screen prompt, types your PIN/password (supports printable US-ASCII, including uppercase and symbols such as `@ _ ! ~ { }`), and presses Enter.
+   - Use `--no-enter` if your phone auto-confirms the PIN, or `--legacy` to use the old keyboard-only Space/Space/Backspace unlock sequence (use legacy with the lock screen already awake; prefer the default touchscreen flow from a screen-off phone).
+   - The lock screen remains `FLAG_SECURE` and cannot be screenshotted before unlock; that is expected.
 3. Open Android Settings and capture a live screenshot using:
    `python phone_bridge.py do meta+i sleep:1.2`
 4. Read `latest.png` after EVERY step so you can see the exact screen state and focus highlight before sending the next keys.
