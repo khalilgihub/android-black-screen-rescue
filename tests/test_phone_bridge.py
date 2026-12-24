@@ -1684,6 +1684,97 @@ class MtpWaitTests(unittest.TestCase):
                 probe.assert_not_called()
 
 
+class MtpScreenshotFolderTests(unittest.TestCase):
+    def _make_folder_bridge(self):
+        bridge = make_mtp_bridge()
+        names = {
+            10: "Pictures",
+            11: "DCIM",
+            12: "Download",
+            20: "Screenshots",
+            21: "Screenshot",
+            22: "Camera",
+            23: "screenshot",
+            24: "Screenshots",
+            30: "Screenshot_old.png",
+            31: "Screenshot_20261224-181242.jpg",
+            32: "not_a_screenshot.jpg",
+            33: "Screenshot_dcim.jpg",
+            34: "Screenshot_lowercase.jpg",
+        }
+        children = {
+            0xFFFFFFFF: [10, 11, 12],
+            10: [20, 21, 22, 23],
+            11: [24],
+            12: [32],
+            20: [30],
+            21: [31],
+            22: [32],
+            23: [34],
+            24: [33],
+        }
+        calls = []
+
+        def fake_mtp_cmd(code, params=(), timeout_ms=None):
+            calls.append((code, params))
+            if code == 0x1002:
+                return 0x2001, b""
+            if code == 0x1003:
+                return 0x2001, b""
+            if code == 0x1004:
+                return 0x2001, struct.pack("<II", 1, 0x10001)
+            if code == 0x1007:
+                ids = children.get(params[2], [])
+                return 0x2001, struct.pack("<I" + "I" * len(ids), len(ids), *ids)
+            raise AssertionError(f"unexpected MTP command 0x{code:04x} {params}")
+
+        bridge.mtp_cmd = mock.Mock(side_effect=fake_mtp_cmd)
+        bridge._get_object_filename = mock.Mock(side_effect=lambda h: names.get(h, ""))
+        return bridge, calls
+
+    def test_open_mtp_screenshots_combines_singular_and_plural_folders(self):
+        bridge, _ = self._make_folder_bridge()
+
+        handles = bridge._open_mtp_screenshots()
+
+        self.assertEqual(handles, [30, 31, 34, 33])
+        for folder_handle in (20, 21, 23, 24):
+            bridge.mtp_cmd.assert_any_call(0x1007, (0x10001, 0x0000, folder_handle))
+        # The empty/legacy folder must not stop the scan before the active one.
+        self.assertEqual(bridge.lib.claims, [(0x1234, 0)])
+
+        bridge._close_mtp()
+        self.assertEqual(bridge.lib.releases, [(0x1234, 0)])
+        self.assertFalse(bridge.claimed)
+
+    def test_open_mtp_screenshots_raises_when_no_matching_folder(self):
+        bridge = make_mtp_bridge()
+        names = {10: "Pictures", 11: "DCIM", 20: "Screenshots_backup"}
+
+        def fake_mtp_cmd(code, params=(), timeout_ms=None):
+            if code == 0x1002 or code == 0x1003:
+                return 0x2001, b""
+            if code == 0x1004:
+                return 0x2001, struct.pack("<II", 1, 0x10001)
+            if code == 0x1007:
+                if params[2] == 0xFFFFFFFF:
+                    ids = [10, 11]
+                elif params[2] == 10:
+                    ids = [20]
+                else:
+                    ids = []
+                return 0x2001, struct.pack("<I" + "I" * len(ids), len(ids), *ids)
+            raise AssertionError(f"unexpected MTP command 0x{code:04x}")
+
+        bridge.mtp_cmd = mock.Mock(side_effect=fake_mtp_cmd)
+        bridge._get_object_filename = mock.Mock(side_effect=lambda h: names.get(h, ""))
+
+        with self.assertRaisesRegex(RuntimeError, "Screenshots/Screenshot"):
+            bridge._open_mtp_screenshots()
+        bridge._close_mtp()
+        self.assertFalse(bridge.claimed)
+
+
 class CliTests(unittest.TestCase):
     def _run_main(self, argv, bridge):
         stdout = io.StringIO()
@@ -1831,9 +1922,8 @@ class CliTests(unittest.TestCase):
             with self.subTest(argv=argv):
                 self._run_main_error(argv)
 
-    def test_unlock_wait_prechecks_then_unlocks_and_polls_mtp(self):
+    def test_unlock_wait_unlocks_then_polls_mtp(self):
         bridge = mock.Mock()
-        bridge.probe_mtp_storage.return_value = None
         bridge.wait_for_unlock.return_value = "confirmed"
         bridge.last_wait_message = "Unlock confirmed: MTP storage is exposed (1 storage(s))."
         self._run_main(
@@ -1848,24 +1938,26 @@ class CliTests(unittest.TestCase):
             bridge,
         )
 
-        bridge.probe_mtp_storage.assert_called_once_with()
+        bridge.probe_mtp_storage.assert_not_called()
         bridge.unlock.assert_called_once_with("1234", enter=True)
         bridge.wait_for_unlock.assert_called_once_with(2.5)
         bridge.close.assert_called_once_with()
         self.assertIn("Unlock confirmed", self.last_stdout)
         self.assertEqual(self.last_stderr, "")
 
-    def test_unlock_wait_skips_input_if_already_unlocked(self):
+    def test_unlock_wait_does_not_skip_input_when_mtp_storage_visible(self):
         bridge = mock.Mock()
         bridge.probe_mtp_storage.return_value = [0x10001]
+        bridge.wait_for_unlock.return_value = "confirmed"
+        bridge.last_wait_message = "Unlock confirmed: MTP storage is exposed (1 storage(s))."
         self._run_main(["phone_bridge.py", "unlock", "1234", "--wait"], bridge)
 
-        bridge.probe_mtp_storage.assert_called_once_with()
-        bridge.unlock.assert_not_called()
+        bridge.probe_mtp_storage.assert_not_called()
+        bridge.unlock.assert_called_once_with("1234", enter=True)
         bridge.send_keys.assert_not_called()
-        bridge.wait_for_unlock.assert_not_called()
+        bridge.wait_for_unlock.assert_called_once_with(10.0)
         bridge.close.assert_called_once_with()
-        self.assertIn("already unlocked", self.last_stdout)
+        self.assertNotIn("already unlocked", self.last_stdout)
         self.assertNotIn("1234", self.last_stdout)
 
     def test_unlock_wait_timeout_message_is_unconfirmed_not_error(self):
@@ -1915,7 +2007,7 @@ class CliTests(unittest.TestCase):
 
     def test_pattern_wait_draws_then_polls_mtp_without_echoing_pattern(self):
         bridge = mock.Mock()
-        bridge.probe_mtp_storage.return_value = None
+        bridge.probe_mtp_storage.return_value = [0x10001]
         bridge.wait_for_unlock.return_value = "confirmed"
         bridge.last_wait_message = "Unlock confirmed: MTP storage is exposed (1 storage(s))."
         self._run_main(
@@ -1930,6 +2022,7 @@ class CliTests(unittest.TestCase):
             bridge,
         )
 
+        bridge.probe_mtp_storage.assert_not_called()
         bridge.draw_pattern.assert_called_once_with(
             "1235789", (0.1, 0.456, 0.9, 0.83)
         )
@@ -1942,7 +2035,7 @@ class CliTests(unittest.TestCase):
 
     def test_wait_command_passes_pinned_flag_with_explicit_vid_pid(self):
         bridge = mock.Mock()
-        bridge.probe_mtp_storage.return_value = None
+        bridge.probe_mtp_storage.return_value = [0x10001]
         bridge.wait_for_unlock.return_value = "confirmed"
         bridge.last_wait_message = "Unlock confirmed: MTP storage is exposed (1 storage(s))."
         find, load, detect, bridge_cls = self._run_main(
@@ -1963,7 +2056,7 @@ class CliTests(unittest.TestCase):
         bridge_cls.assert_called_once_with(
             "fake-lib", 0x0E8D, 0x2008, pinned=True
         )
-        bridge.probe_mtp_storage.assert_called_once_with()
+        bridge.probe_mtp_storage.assert_not_called()
         bridge.unlock.assert_called_once_with("1234", enter=True)
         bridge.wait_for_unlock.assert_called_once_with(10.0)
         bridge.close.assert_called_once_with()

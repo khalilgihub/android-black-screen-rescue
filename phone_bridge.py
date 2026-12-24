@@ -10,8 +10,8 @@ How it works:
      a virtual USB keyboard, absolute touchscreen, and System Wake key and
      inject input without the host OS intercepting it.
   2. Uses USB Bulk IN/OUT endpoints (raw MTP over the same libusb handle) to
-     diff Pictures/Screenshots before & after PrintScreen and pull the brand-new
-     PNG screenshot in ~1 second.
+     diff Screenshot(s) folders before & after PrintScreen and pull the brand-new
+     screenshot (PNG or JPG) in ~1 second.
 
 Usage:
   python phone_bridge.py list
@@ -1194,27 +1194,35 @@ class PhoneBridge:
             )
         sid = storages[0]
 
-        # Locate Pictures/Screenshots (fallback: DCIM/Screenshots)
         code, data = self.mtp_cmd(0x1007, (sid, 0x0000, 0xFFFFFFFF))
         root_handles = self._parse_u32_array(data)
+        # Locate all Screenshot(s) folders under Pictures/DCIM. Some phones
+        # keep creating files in the singular "Screenshot" folder while a stale
+        # legacy "Screenshots" folder also exists (or vice versa), so scan both.
         root_map = {self._get_object_filename(h): h for h in root_handles}
-
-        ss_handle = None
+        screenshot_handles = []
+        found_folder = False
+        seen_folders = set()
         for parent_name in ("Pictures", "DCIM"):
-            if parent_name in root_map:
-                code, data = self.mtp_cmd(0x1007, (sid, 0x0000, root_map[parent_name]))
-                for h in self._parse_u32_array(data):
-                    if self._get_object_filename(h) in ("Screenshots", "Screenshot"):
-                        ss_handle = h
-                        break
-            if ss_handle:
-                break
+            if parent_name not in root_map:
+                continue
+            code, data = self.mtp_cmd(0x1007, (sid, 0x0000, root_map[parent_name]))
+            for h in self._parse_u32_array(data):
+                if h in seen_folders:
+                    continue
+                folder_name = self._get_object_filename(h)
+                if folder_name.lower() not in ("screenshots", "screenshot"):
+                    continue
+                seen_folders.add(h)
+                found_folder = True
+                code, data = self.mtp_cmd(0x1007, (sid, 0x0000, h))
+                screenshot_handles.extend(self._parse_u32_array(data))
 
-        if not ss_handle:
-            raise RuntimeError("Could not find Pictures/Screenshots or DCIM/Screenshots folder.")
-
-        code, data = self.mtp_cmd(0x1007, (sid, 0x0000, ss_handle))
-        return self._parse_u32_array(data)
+        if not found_folder:
+            raise RuntimeError(
+                "Could not find a Screenshots/Screenshot folder under Pictures or DCIM."
+            )
+        return screenshot_handles
 
     def _close_mtp(self):
         try:
@@ -1673,10 +1681,6 @@ def main():
         else PhoneBridge(lib, vid, pid)
     )
     try:
-        if ns.wait and ns.command in ("unlock", "pattern"):
-            if bridge.probe_mtp_storage():
-                print("Phone already unlocked (MTP storage exposed); skipped unlock input.")
-                return
         if ns.command == "wake":
             bridge.send_wake()
             print("Wake key sent.")
