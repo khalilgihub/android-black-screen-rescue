@@ -71,6 +71,29 @@ Before trying this, keep a few real-world Android security limits in mind:
 
 ---
 
+## Desktop GUI (Tkinter, No Extra Install)
+
+Prefer clicking over typing commands? Launch the desktop GUI:
+
+```bash
+python phone_bridge_gui.py
+# or through the main script:
+python phone_bridge.py gui
+```
+
+On Windows you can also double-click **`start_gui.bat`**.
+
+The GUI wraps the same `phone_bridge.py` engine (still Python stdlib only; `tkinter` ships with Python):
+
+- **Device bar:** choose Auto-detect or a specific USB device, **Refresh / Probe**, **Check MTP**, and see live libusb path, Android device, and MTP storage status.
+- **Unlock tab:** switch between **PIN / Password** (masked field, optional Show, Enter, and legacy keyboard-only mode) and **Pattern** (3x3 clickable dot pad, pattern field, and editable grid bounds with **Load profile...** / **Save profile...** JSON support). Shared options control MTP confirmation, wait timeout, and bouncer delay override.
+- **Keys & Touch tab:** send `keys` / `do` token sequences (for example `meta+i sleep:1.2` or `tab*3 enter`), optionally with **Send + Snap**; quick keys (Wake, Esc / Back, Home, Enter, Meta+I); tap, swipe, and unlock swipe-up controls.
+- **ADB & Help tab:** **Approve ADB RSA...** helper (requires `adb` on PATH) and a quick workflow reminder.
+- **Phone screen preview + activity log:** **Snap Screen** presses PrintScreen, pulls the new screenshot over raw MTP, and previews `latest.png` (with width/height, size, and timestamp). **Open Image** opens it in your default viewer. Preview uses Pillow if it happens to be installed, otherwise Tk's built-in image support and a Windows PowerShell conversion fallback for JPEG screenshots - no `pip install` required.
+- **Safety:** actions run in a background worker so the window stays responsive; one fresh USB handle is opened/closed per action; patterns require a confirmation dialog, send exactly **one** attempt, and are **never auto-retried**. All the same MTP/Charging-only/lock-screen caveats apply: if the phone is Charging only, HID input still works but MTP confirmation and Snap Screen cannot. On AFU phones that keep MTP storage visible while locked, `Unlock confirmed` only means storage is exposed - verify with **Snap Screen**.
+
+---
+
 ## Fastest Method: Let a Vision-Capable AI Agent Do It for You
 
 Instead of manually guessing menu positions on your phone brand's Settings layout, hand this repo to any **vision-capable AI coding agent** (one that can run terminal commands and view image files):
@@ -209,6 +232,7 @@ adb pull -a /storage/emulated/0/Pictures/Screenshots ./backup/Screenshots
 | Command | Description |
 |---|---|
 | `python phone_bridge.py list` | List connected USB devices (`VID:PID`) and show detected `libusb` path |
+| `python phone_bridge.py gui` | Open the desktop GUI (same as `python phone_bridge_gui.py`, or double-click `start_gui.bat` on Windows) |
 | `python phone_bridge.py wake` | Send only the AOA HID System Wake key (wakes screen without toggling power or typing) |
 | `python phone_bridge.py tap <x> <y>` | Tap a normalized screen coordinate (`0..1`) with the absolute touchscreen |
 | `python phone_bridge.py swipe <x0> <y0> <x1> <y1> [ms]` | Drag between normalized screen coordinates with the absolute touchscreen (default 280 ms) |
@@ -231,7 +255,7 @@ adb pull -a /storage/emulated/0/Pictures/Screenshots ./backup/Screenshots
 
 ## Troubleshooting & Hard-Won Gotchas
 
-- **`No new screenshot saved!`:** The display may be asleep, or the foreground screen may be `FLAG_SECURE` (some apps/password prompts, and some OEM lock screens). Wake it first (`wake`), then try `do meta+enter sleep:0.5 meta+i` to escape a secure screen back to Settings. The bridge scans both plural and singular `Screenshot(s)` folders under `Pictures` and `DCIM`; check MTP storage is actually exposed (Charging-only mode cannot take MTP screenshots).
+- **`No new screenshot saved!`:** The display may be asleep, or the foreground screen may be `FLAG_SECURE` (some apps/password prompts, and some OEM lock screens). Wake it first (`wake`), then try `do meta+enter sleep:0.5 meta+i` to escape a secure screen back to Settings. The bridge scans both plural and singular `Screenshot(s)` folders under `Pictures` and `DCIM`. The GUI's **Snap Screen** button does the same thing; check MTP storage is actually exposed (Charging-only mode cannot take MTP screenshots).
 - **Plain `scrcpy --otg` picks your laptop webcam instead of your phone:** Always pass `-s <serial>` to `scrcpy --otg`, or use `phone_bridge.py` directly.
 - **`Could not open USB device` during RSA approval:** `adb.exe` holds an exclusive handle on the ADB interface while running. That's why `approve-rsa` runs `adb kill-server` right before sending the AOA HID keys (the RSA dialog remains on screen after `adb kill-server`).
 - **Focus resets between `phone_bridge.py` runs:** Unregistering the virtual HID keyboard causes Android to clear focus. Always combine your navigation + `enter` in the **same** `do` command (e.g., `do tab*2 down*25 enter`).

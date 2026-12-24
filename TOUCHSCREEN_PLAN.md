@@ -19,7 +19,7 @@ Non-goals:
 - No lock-screen screenshots or mirroring. `FLAG_SECURE` stays untouched.
 - No bypassing PIN/pattern/password, BFU, Samsung USB blocking, or Pixel Advanced Protection.
 - No brute-force or automatic retry loops.
-- No GUI yet.
+- No GUI at plan time (added later in `phone_bridge_gui.py` / `gui_backend.py`; this plan covers the touchscreen/pattern engine).
 
 Assumptions:
 

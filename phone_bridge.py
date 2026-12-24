@@ -15,6 +15,7 @@ How it works:
 
 Usage:
   python phone_bridge.py list
+  python phone_bridge.py gui
   python phone_bridge.py wake
   python phone_bridge.py tap 0.5 0.5
   python phone_bridge.py swipe 0.5 0.82 0.5 0.22 280
@@ -1552,13 +1553,21 @@ def main():
     parser.add_argument(
         "command",
         choices=[
-            "list", "wake", "tap", "swipe", "unlock", "pattern", "aim", "snap",
+            "list", "gui", "wake", "tap", "swipe", "unlock", "pattern", "aim", "snap",
             "do", "keys", "approve-rsa",
         ],
         help="Action to perform",
     )
     parser.add_argument("args", nargs="*", help="Command arguments (e.g. key tokens or password)")
     ns = parser.parse_args()
+
+    if ns.command == "gui":
+        try:
+            import phone_bridge_gui
+        except ImportError as exc:
+            parser.error(f"GUI requires tkinter: {exc}")
+        phone_bridge_gui.main(libusb_path=ns.libusb, out_path=ns.out)
+        return
 
     tap_args = None
     swipe_args = None
