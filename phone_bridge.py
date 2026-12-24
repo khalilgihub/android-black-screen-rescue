@@ -7,8 +7,8 @@ USB Debugging (ADB) is OFF — with zero third-party Python packages required.
 
 How it works:
   1. Uses USB Control Endpoint 0 (Android Open Accessory 2.0 HID) to register
-     a virtual USB keyboard and inject keystrokes (including Meta+I for Settings
-     and PrintScreen) without the host OS intercepting them.
+     a virtual USB keyboard, absolute touchscreen, and System Wake key and
+     inject input without the host OS intercepting it.
   2. Uses USB Bulk IN/OUT endpoints (raw MTP over the same libusb handle) to
      diff Pictures/Screenshots before & after PrintScreen and pull the brand-new
      PNG screenshot in ~1 second.
@@ -16,6 +16,8 @@ How it works:
 Usage:
   python phone_bridge.py list
   python phone_bridge.py wake
+  python phone_bridge.py tap 0.5 0.5
+  python phone_bridge.py swipe 0.5 0.82 0.5 0.22 280
   python phone_bridge.py unlock <password>
   python phone_bridge.py aim
   python phone_bridge.py snap
@@ -27,6 +29,7 @@ Usage:
 import argparse
 import ctypes
 import glob
+import math
 import os
 import platform
 import shutil
@@ -50,6 +53,17 @@ HID_ID_MOUSE = 4
 
 HID_STARTUP_DELAY = 1.2  # seconds to wait after registering HIDs (verified live)
 WAKE_PRESS_DELAY = 0.05  # seconds to hold System Wake before releasing it
+
+# Absolute touchscreen report constants (normalized 0..1 -> 0..32767)
+TOUCH_RAW_MAX = 32767
+TOUCH_FLAGS_UP = 0b00
+TOUCH_FLAGS_DOWN = 0b11
+TOUCH_CONTACT_ID = 0
+TOUCH_CONTACT_COUNT = 1
+TOUCH_TAP_HOLD_DELAY = 0.05
+TOUCH_SETTLE_DELAY = 0.04
+TOUCH_SWIPE_DURATION_MS = 280
+TOUCH_SWIPE_STEPS = 12
 
 # Standard USB Boot Keyboard HID Report Descriptor (8-byte report)
 KEYBOARD_REPORT_DESC = bytes([
@@ -125,10 +139,103 @@ SYSTEM_REPORT_DESC = bytes([
     0xC0,        # End Collection
 ])
 
+# Fixed-slot single-finger touchscreen descriptor (7-byte report).
+# Contact Identifier is required for Linux to bind hid-multitouch and expose
+# ABS_MT_POSITION_X/Y, which Android requires to classify a touchscreen.
+TOUCHSCREEN_REPORT_DESC = bytes([
+    0x05, 0x0D,        # Usage Page (Digitizers)
+    0x09, 0x04,        # Usage (Touch Screen)
+    0xA1, 0x01,        # Collection (Application)
+    0x09, 0x22,        #   Usage (Finger)
+    0xA1, 0x02,        #   Collection (Logical)
+    0x09, 0x42,        #     Usage (Tip Switch)
+    0x09, 0x32,        #     Usage (In Range)
+    0x15, 0x00,        #     Logical Minimum (0)
+    0x25, 0x01,        #     Logical Maximum (1)
+    0x75, 0x01,        #     Report Size (1)
+    0x95, 0x02,        #     Report Count (2)
+    0x81, 0x02,        #     Input (Data, Var, Abs) - flags byte, 2 bits used
+    0x75, 0x06,        #     Report Size (6)
+    0x95, 0x01,        #     Report Count (1)
+    0x81, 0x01,        #     Input (Constant) - pad flags byte to 8 bits
+    0x09, 0x51,        #     Usage (Contact Identifier)
+    0x15, 0x00,        #     Logical Minimum (0)
+    0x25, 0x0F,        #     Logical Maximum (15)
+    0x75, 0x08,        #     Report Size (8)
+    0x95, 0x01,        #     Report Count (1)
+    0x81, 0x02,        #     Input (Data, Var, Abs)
+    0x05, 0x01,        #     Usage Page (Generic Desktop)
+    0x09, 0x30,        #     Usage (X)
+    0x15, 0x00,        #     Logical Minimum (0)
+    0x26, 0xFF, 0x7F,  #     Logical Maximum (32767)
+    0x75, 0x10,        #     Report Size (16)
+    0x95, 0x01,        #     Report Count (1)
+    0x81, 0x02,        #     Input (Data, Var, Abs)
+    0x09, 0x31,        #     Usage (Y)
+    0x15, 0x00,        #     Logical Minimum (0)
+    0x26, 0xFF, 0x7F,  #     Logical Maximum (32767)
+    0x75, 0x10,        #     Report Size (16)
+    0x95, 0x01,        #     Report Count (1)
+    0x81, 0x02,        #     Input (Data, Var, Abs)
+    0xC0,              #   End Collection (Logical)
+    0x05, 0x0D,        #   Usage Page (Digitizers)
+    0x09, 0x54,        #   Usage (Contact Count)
+    0x15, 0x00,        #   Logical Minimum (0)
+    0x25, 0x01,        #   Logical Maximum (1)
+    0x75, 0x08,        #   Report Size (8)
+    0x95, 0x01,        #   Report Count (1)
+    0x81, 0x02,        #   Input (Data, Var, Abs)
+    0xC0,              # End Collection (Application)
+])
+
 
 def build_wake_report(pressed):
     """Return the 1-byte HID System Wake report (press or release)."""
     return b"\x01" if pressed else b"\x00"
+
+
+def normalize_to_raw(value):
+    """Clamp a normalized 0.0..1.0 screen coordinate and scale to 0..32767."""
+    value = float(value)
+    if not math.isfinite(value):
+        raise ValueError("Touch coordinate must be a finite number")
+    value = max(0.0, min(1.0, value))
+    return int(round(value * TOUCH_RAW_MAX))
+
+
+def build_touch_report(down, x, y):
+    """Build a 7-byte touch report: flags, contact ID, X, Y (LE16), count."""
+    flags = TOUCH_FLAGS_DOWN if down else TOUCH_FLAGS_UP
+    return struct.pack(
+        "<BBHHB",
+        flags,
+        TOUCH_CONTACT_ID,
+        normalize_to_raw(x),
+        normalize_to_raw(y),
+        TOUCH_CONTACT_COUNT,
+    )
+
+
+def interpolate_line(x0, y0, x1, y1, steps, duration_ms):
+    """Return steps+1 evenly timed touch points as (x, y, delay_s).
+
+    The first delay is zero. Each following delay is equal and together they
+    sum to duration_ms / 1000 seconds.
+    """
+    if steps < 1:
+        raise ValueError("Touch interpolation needs at least 1 step")
+    if duration_ms < 0:
+        raise ValueError("Touch duration must be non-negative")
+    x0, y0, x1, y1, duration_ms = map(float, (x0, y0, x1, y1, duration_ms))
+    delay_s = duration_ms / 1000.0 / steps
+    return [
+        (
+            x0 + (x1 - x0) * i / steps,
+            y0 + (y1 - y0) * i / steps,
+            0.0 if i == 0 else delay_s,
+        )
+        for i in range(steps + 1)
+    ]
 
 
 MOD_CTRL = 0x01
@@ -438,7 +545,7 @@ class PhoneBridge:
         self.lib.libusb_close(self.h)
         self.lib.libusb_exit(self.ctx)
 
-    # --- AOA 2.0 HID Keyboard & System Control ---
+    # --- AOA 2.0 HID Keyboard, Touchscreen & System Control ---
     def _ctrl(self, req, val, idx, data=b""):
         buf = ctypes.create_string_buffer(data, len(data)) if data else None
         r = self.lib.libusb_control_transfer(self.h, REQ_TYPE_OUT, req, val, idx, buf, len(data), 1000)
@@ -498,6 +605,67 @@ class PhoneBridge:
             hid.send(HID_ID_SYSTEM_CONTROL, build_wake_report(True))
             time.sleep(WAKE_PRESS_DELAY)
             hid.send(HID_ID_SYSTEM_CONTROL, build_wake_report(False))
+
+    def touch_tap(self, x, y):
+        """Tap normalized screen coordinate (x, y) with an absolute touch report."""
+        down_report = build_touch_report(True, x, y)
+        up_report = build_touch_report(False, x, y)
+        with HidSession(self._ctrl) as hid:
+            hid.register(HID_ID_TOUCHSCREEN, TOUCHSCREEN_REPORT_DESC)
+            hid.wait_ready()
+            touching = False
+            try:
+                touching = True
+                hid.send(HID_ID_TOUCHSCREEN, down_report)
+                time.sleep(TOUCH_TAP_HOLD_DELAY)
+                hid.send(HID_ID_TOUCHSCREEN, up_report)
+                touching = False
+            finally:
+                if touching:
+                    try:
+                        hid.send(HID_ID_TOUCHSCREEN, up_report)
+                    except Exception:
+                        pass
+
+    def touch_swipe(
+        self,
+        x0,
+        y0,
+        x1,
+        y1,
+        duration_ms=TOUCH_SWIPE_DURATION_MS,
+        steps=TOUCH_SWIPE_STEPS,
+    ):
+        """Drag from (x0, y0) to (x1, y1) with normalized absolute touch reports."""
+        points = interpolate_line(x0, y0, x1, y1, steps, duration_ms)
+        first_x, first_y, _ = points[0]
+        last_x, last_y, _ = points[-1]
+        down_report = build_touch_report(True, first_x, first_y)
+        final_up_report = build_touch_report(False, last_x, last_y)
+        current_x, current_y = first_x, first_y
+        with HidSession(self._ctrl) as hid:
+            hid.register(HID_ID_TOUCHSCREEN, TOUCHSCREEN_REPORT_DESC)
+            hid.wait_ready()
+            touching = False
+            try:
+                touching = True
+                hid.send(HID_ID_TOUCHSCREEN, down_report)
+                time.sleep(TOUCH_SETTLE_DELAY)
+                for px, py, delay_s in points[1:]:
+                    time.sleep(delay_s)
+                    hid.send(HID_ID_TOUCHSCREEN, build_touch_report(True, px, py))
+                    current_x, current_y = px, py
+                hid.send(HID_ID_TOUCHSCREEN, final_up_report)
+                touching = False
+            finally:
+                if touching:
+                    try:
+                        hid.send(
+                            HID_ID_TOUCHSCREEN,
+                            build_touch_report(False, current_x, current_y),
+                        )
+                    except Exception:
+                        pass
 
     def run_aim_mode(self, step=25):
         """Interactive AOA HID Mouse + Keyboard mode for pattern unlock (inspired by u/InsaneNutter)."""
@@ -766,11 +934,39 @@ def main():
     parser.add_argument("--out", default="latest.png", help="Output PNG path (default: latest.png)")
     parser.add_argument(
         "command",
-        choices=["list", "wake", "unlock", "aim", "snap", "do", "keys", "approve-rsa"],
+        choices=[
+            "list", "wake", "tap", "swipe", "unlock", "aim", "snap", "do",
+            "keys", "approve-rsa",
+        ],
         help="Action to perform",
     )
     parser.add_argument("args", nargs="*", help="Command arguments (e.g. key tokens or password)")
     ns = parser.parse_args()
+
+    tap_args = None
+    swipe_args = None
+    if ns.command == "tap":
+        if len(ns.args) != 2:
+            parser.error("tap requires: tap <x> <y> (normalized coordinates 0..1)")
+        try:
+            tap_args = tuple(float(v) for v in ns.args)
+        except ValueError:
+            parser.error("tap coordinates must be numbers")
+        if not all(math.isfinite(v) for v in tap_args):
+            parser.error("tap coordinates must be finite numbers")
+    elif ns.command == "swipe":
+        if len(ns.args) not in (4, 5):
+            parser.error("swipe requires: swipe <x0> <y0> <x1> <y1> [duration_ms]")
+        try:
+            swipe_args = tuple(float(v) for v in ns.args)
+        except ValueError:
+            parser.error("swipe arguments must be numbers")
+        if not all(math.isfinite(v) for v in swipe_args):
+            parser.error("swipe arguments must be finite numbers")
+        if len(swipe_args) == 4:
+            swipe_args += (float(TOUCH_SWIPE_DURATION_MS),)
+        if swipe_args[4] < 0:
+            parser.error("swipe duration_ms must be non-negative")
 
     lib_path = find_libusb(ns.libusb)
     lib = load_libusb(lib_path)
@@ -807,6 +1003,15 @@ def main():
         if ns.command == "wake":
             bridge.send_wake()
             print("Wake key sent.")
+        elif ns.command == "tap":
+            bridge.touch_tap(*tap_args)
+            print(f"Tap sent: ({tap_args[0]:g}, {tap_args[1]:g})")
+        elif ns.command == "swipe":
+            bridge.touch_swipe(*swipe_args)
+            print(
+                f"Swipe sent: ({swipe_args[0]:g}, {swipe_args[1]:g}) -> "
+                f"({swipe_args[2]:g}, {swipe_args[3]:g}) in {swipe_args[4]:g} ms"
+            )
         elif ns.command == "unlock":
             if not ns.args:
                 raise SystemExit("Usage: python phone_bridge.py unlock <password_or_pin>")
